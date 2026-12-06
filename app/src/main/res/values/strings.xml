@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">CatapultAutoBot</string>
+    <string name="accessibility_service_label">CatapultAutoBot — التحكم التلقائي</string>
+    <string name="accessibility_service_description">يعرض شريط تحكم عائم مدمج وينفذ إيماءات السحب والمهارات في ألعاب المنجنيق باستخدام معادلات المقذوفات.</string>
+
+    <string name="hero_subtitle">نظام التوجيه الباليستي التلقائي</string>
+    <string name="service_status_title">حالة خدمة إمكانية الوصول</string>
+    <string name="service_status_enabled">الخدمة مفعّلة وجاهزة للعمل</string>
+    <string name="service_status_disabled">الخدمة غير مفعّلة حالياً</string>
+    <string name="service_status_hint_enabled">يمكنك الآن فتح اللعبة واستخدام شريط التحكم العائم للتشغيل والمعايرة.</string>
+    <string name="service_status_hint_disabled">فعّل خدمة CatapultAutoBot من إعدادات إمكانية الوصول لإظهار شريط التحكم العائم.</string>
+    <string name="open_accessibility_settings">فتح إعدادات إمكانية الوصول</string>
+
+    <string name="features_section_title">قدرات الشريط العائم</string>
+    <string name="feature_ballistic_title">حلّال المقذوفات الفيزيائي</string>
+    <string name="feature_ballistic_desc">يحسب متجه السحب من نقطة الارتكاز بدقة مع اهتزاز دقيق ±0.6% للأهداف الأرضية والطائرة.</string>
+    <string name="feature_skills_title">تفعيل المهارات تلقائياً</string>
+    <string name="feature_skills_desc">ينفذ نقرة الإصلاح كل 8 طلقات والمهارة الزرقاء كل 14 طلقة بتسلسل إيماءات متزامن.</string>
+    <string name="feature_calibration_title">معايرة القوة والسرعة</string>
+    <string name="feature_calibration_desc">تحكم فوري في القوة (75%–130%) وسرعة الإطلاق (1.0s / 1.4s / 1.9s) مع إمكانية الطي والسحب.</string>
+
+    <string name="overlay_play">▶ تشغيل</string>
+    <string name="overlay_pause">⏸ إيقاف</string>
+    <string name="overlay_mode_all">🎯 شامل</string>
+    <string name="overlay_mode_ground">🎯 أرضي</string>
+    <string name="overlay_mode_air">🎯 طائر</string>
+    <string name="overlay_power_minus">−</string>
+    <string name="overlay_power_plus">+</string>
+    <string name="overlay_collapse">▾</string>
+    <string name="overlay_expand">🎯 ▸</string>
+</resources>
