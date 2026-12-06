@@ -12,8 +12,10 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -22,6 +24,8 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -30,6 +34,7 @@ class CatapultAccessibilityService : AccessibilityService() {
 
     private lateinit var windowManager: WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val visionExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private var rootOverlay: LinearLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
@@ -37,6 +42,7 @@ class CatapultAccessibilityService : AccessibilityService() {
     private lateinit var dragHandleView: TextView
     private lateinit var playPauseView: TextView
     private lateinit var modeView: TextView
+    private lateinit var enemyCountView: TextView
     private lateinit var powerMinusView: TextView
     private lateinit var powerValueView: TextView
     private lateinit var powerPlusView: TextView
@@ -49,13 +55,25 @@ class CatapultAccessibilityService : AccessibilityService() {
 
     private var isRunning = false
     private var isCollapsed = false
-    private var targetMode = TargetMode.ALL
+    private var targetMode = TargetMode.SMART
     private var powerPercent = BallisticSolver.DEFAULT_POWER_PERCENT
     private val cooldownOptionsMs = longArrayOf(1400L, 1000L, 1900L)
     private val cooldownLabels = arrayOf("1.4s", "1.0s", "1.9s")
     private var cooldownIndex = 0
     private var shotCount = 0
     private var activeSequenceToken = 0
+
+    // Closed-loop vision memory & bracketing self-correction
+    private var lastTargetNormX: Float? = null
+    private var lastTargetNormY: Float? = null
+    private var consecutiveMisses = 0
+    private var adaptiveOffset = 1.0f
+    private val bracketOffsets = floatArrayOf(0.05f, -0.05f, 0.09f, -0.09f)
+    private var emptyScanCount = 0
+
+    // Skill cooldown tracking (elapsedRealtime)
+    private var lastBlueSkillTimeMs = 0L
+    private var lastRedSkillTimeMs = 0L
 
     private var landscapeWidth = 1920
     private var landscapeHeight = 1080
@@ -70,7 +88,7 @@ class CatapultAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Gesture automation is controlled directly via the floating overlay bar.
+        // Vision + gesture automation is controlled via the floating control bar.
     }
 
     override fun onInterrupt() {
@@ -84,16 +102,17 @@ class CatapultAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        teardown()
+        teardownOverlay()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        teardown()
+        teardownOverlay()
+        visionExecutor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun teardown() {
+    private fun teardownOverlay() {
         stopAutomation()
         mainHandler.removeCallbacksAndMessages(null)
         rootOverlay?.let { view ->
@@ -178,6 +197,15 @@ class CatapultAccessibilityService : AccessibilityService() {
             bold = true,
         )
 
+        enemyCountView = createStyledChip(
+            text = "👾 0",
+            bgColor = Color.parseColor("#161F2E"),
+            strokeColor = Color.parseColor("#334155"),
+            textColor = Color.parseColor("#94A3B8"),
+            horizontalPaddingDp = 7,
+            bold = true,
+        )
+
         powerMinusView = createStyledChip(
             text = getString(R.string.overlay_power_minus),
             bgColor = Color.parseColor("#1E293B"),
@@ -250,6 +278,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         addChild(expandPillView, addGapAfter = false, collapsible = false)
         addChild(playPauseView)
         addChild(modeView)
+        addChild(enemyCountView)
         addChild(powerMinusView)
         addChild(powerValueView)
         addChild(powerPlusView)
@@ -265,6 +294,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         attachDraggableClick(powerPlusView) { adjustPower(BallisticSolver.POWER_STEP_PERCENT) }
         attachDraggableClick(speedView) { cycleCooldownSpeed() }
         attachDraggableClick(collapseView) { setCollapsed(true) }
+        attachDraggableClick(enemyCountView, null)
         attachDraggableClick(powerValueView, null)
         attachDraggableClick(shotCounterView, null)
 
@@ -277,8 +307,8 @@ class CatapultAccessibilityService : AccessibilityService() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.LEFT
-            x = dp(16)
-            y = dp(48)
+            x = dp(12)
+            y = dp(18)
         }
 
         rootOverlay = container
@@ -421,17 +451,28 @@ class CatapultAccessibilityService : AccessibilityService() {
     private fun startAutomation() {
         isRunning = true
         activeSequenceToken++
+        resetClosedLoopMemory()
         val token = activeSequenceToken
         updatePlayPauseVisuals()
         mainHandler.removeCallbacksAndMessages(null)
-        executeNextShot(token)
+        runAutomationCycle(token)
     }
 
     private fun stopAutomation() {
         isRunning = false
         activeSequenceToken++
+        resetClosedLoopMemory()
         mainHandler.removeCallbacksAndMessages(null)
         updatePlayPauseVisuals()
+        updateEnemyIndicator(0)
+    }
+
+    private fun resetClosedLoopMemory() {
+        lastTargetNormX = null
+        lastTargetNormY = null
+        consecutiveMisses = 0
+        adaptiveOffset = 1.0f
+        emptyScanCount = 0
     }
 
     private fun updatePlayPauseVisuals() {
@@ -458,12 +499,31 @@ class CatapultAccessibilityService : AccessibilityService() {
         updateExpandPillAppearance()
     }
 
+    private fun updateEnemyIndicator(enemyCount: Int) {
+        if (!::enemyCountView.isInitialized) return
+        enemyCountView.text = "👾 $enemyCount"
+        val (fill, stroke, textCol) = when {
+            enemyCount >= 3 -> Triple("#3B151B", "#EF4444", "#FCA5A5")
+            enemyCount >= 1 -> Triple("#2E2110", "#F59E0B", "#FDE68A")
+            else -> Triple("#161F2E", "#334155", "#94A3B8")
+        }
+        enemyCountView.background = createPillDrawable(
+            Color.parseColor(fill),
+            Color.parseColor(stroke),
+            9f,
+            1f,
+        )
+        enemyCountView.setTextColor(Color.parseColor(textCol))
+    }
+
     private fun cycleTargetMode() {
         targetMode = targetMode.next()
         modeView.text = modeLabel(targetMode)
+        resetClosedLoopMemory()
     }
 
     private fun modeLabel(mode: TargetMode): String = when (mode) {
+        TargetMode.SMART -> getString(R.string.overlay_mode_smart)
         TargetMode.ALL -> getString(R.string.overlay_mode_all)
         TargetMode.GROUND -> getString(R.string.overlay_mode_ground)
         TargetMode.AIR -> getString(R.string.overlay_mode_air)
@@ -482,22 +542,162 @@ class CatapultAccessibilityService : AccessibilityService() {
         speedView.text = cooldownLabels[cooldownIndex]
     }
 
-    private fun executeNextShot(token: Int) {
+    private fun runAutomationCycle(token: Int) {
         if (!isRunning || token != activeSequenceToken) return
 
         updateScreenBounds()
+        if (targetMode == TargetMode.SMART && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            captureAndProcessSmartShot(token)
+        } else {
+            executeBlindShot(token)
+        }
+    }
+
+    private fun captureAndProcessSmartShot(token: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            executeBlindShot(token)
+            return
+        }
+        if (visionExecutor.isShutdown) return
+
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            visionExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    val result = EnemyDetector.detectFromScreenshot(screenshot)
+                    mainHandler.post {
+                        if (isRunning && token == activeSequenceToken) {
+                            handleDetectionResult(token, result)
+                        }
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    mainHandler.post {
+                        if (isRunning && token == activeSequenceToken) {
+                            scheduleNextCycle(token, IDLE_RESCAN_DELAY_MS)
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    private fun handleDetectionResult(token: Int, detection: DetectionResult) {
+        if (!isRunning || token != activeSequenceToken) return
+
+        updateEnemyIndicator(detection.enemyCount)
         val w = landscapeWidth.toFloat()
         val h = landscapeHeight.toFloat()
+
+        if (detection.enemyCount == 0 || detection.targets.isEmpty()) {
+            lastTargetNormX = null
+            lastTargetNormY = null
+            consecutiveMisses = 0
+            adaptiveOffset = 1.0f
+            emptyScanCount++
+
+            if (emptyScanCount % EXPLORATORY_SWEEP_INTERVAL == 0) {
+                val sweep = BallisticSolver.solveShot(
+                    screenWidth = w,
+                    screenHeight = h,
+                    mode = TargetMode.GROUND,
+                    powerPercent = powerPercent,
+                    adaptiveOffset = 1.0f,
+                )
+                dispatchSwipeAndSkills(
+                    token = token,
+                    swipe = sweep,
+                    width = w,
+                    height = h,
+                    detection = detection,
+                    primaryTargetNormX = null,
+                )
+            } else {
+                scheduleNextCycle(token, IDLE_RESCAN_DELAY_MS)
+            }
+            return
+        }
+
+        emptyScanCount = 0
+        val primary = detection.targets.first()
+
+        // Closed-loop short-term memory & bracketing self-correction
+        val prevX = lastTargetNormX
+        val prevY = lastTargetNormY
+        val sameTargetStillPresent = prevX != null &&
+            prevY != null &&
+            abs(primary.normX - prevX) < SAME_TARGET_TOLERANCE_X &&
+            abs(primary.normY - prevY) < SAME_TARGET_TOLERANCE_Y
+
+        if (sameTargetStillPresent) {
+            consecutiveMisses++
+            if (consecutiveMisses >= 2) {
+                val idx = (consecutiveMisses - 2) % bracketOffsets.size
+                adaptiveOffset = 1.0f + bracketOffsets[idx]
+            }
+        } else {
+            consecutiveMisses = 0
+            adaptiveOffset = 1.0f
+        }
+
+        lastTargetNormX = primary.normX
+        lastTargetNormY = primary.normY
+
+        val swipe = BallisticSolver.solveFromTarget(
+            screenWidth = w,
+            screenHeight = h,
+            targetNormX = primary.normX,
+            targetNormY = primary.normY,
+            powerPercent = powerPercent,
+            adaptiveOffset = adaptiveOffset,
+        )
+
+        dispatchSwipeAndSkills(
+            token = token,
+            swipe = swipe,
+            width = w,
+            height = h,
+            detection = detection,
+            primaryTargetNormX = primary.normX,
+        )
+    }
+
+    private fun executeBlindShot(token: Int) {
+        val w = landscapeWidth.toFloat()
+        val h = landscapeHeight.toFloat()
+        val fallbackMode = if (targetMode == TargetMode.SMART) TargetMode.ALL else targetMode
         val swipe = BallisticSolver.solveShot(
             screenWidth = w,
             screenHeight = h,
-            mode = targetMode,
+            mode = fallbackMode,
             powerPercent = powerPercent,
+            adaptiveOffset = 1.0f,
         )
+        dispatchSwipeAndSkills(
+            token = token,
+            swipe = swipe,
+            width = w,
+            height = h,
+            detection = null,
+            primaryTargetNormX = null,
+        )
+    }
+
+    private fun dispatchSwipeAndSkills(
+        token: Int,
+        swipe: SwipeVector,
+        width: Float,
+        height: Float,
+        detection: DetectionResult?,
+        primaryTargetNormX: Float?,
+    ) {
+        if (!isRunning || token != activeSequenceToken) return
 
         val path = Path().apply {
-            moveTo(swipe.startX.coerceIn(1f, w - 1f), swipe.startY.coerceIn(1f, h - 1f))
-            lineTo(swipe.endX.coerceIn(1f, w - 1f), swipe.endY.coerceIn(1f, h - 1f))
+            moveTo(swipe.startX.coerceIn(1f, width - 1f), swipe.startY.coerceIn(1f, height - 1f))
+            lineTo(swipe.endX.coerceIn(1f, width - 1f), swipe.endY.coerceIn(1f, height - 1f))
         }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, swipe.durationMs))
@@ -510,62 +710,83 @@ class CatapultAccessibilityService : AccessibilityService() {
                     if (!isRunning || token != activeSequenceToken) return
                     shotCount++
                     shotCounterView.text = "🏹 $shotCount"
-                    handlePostShotSkills(token, w, h)
+
+                    val tapQueue = buildPostShotTapQueue(
+                        width = width,
+                        height = height,
+                        detection = detection,
+                        primaryTargetNormX = primaryTargetNormX,
+                    )
+                    dispatchTapQueue(tapQueue, width, height, token) {
+                        scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
+                    }
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
                     if (!isRunning || token != activeSequenceToken) return
-                    scheduleNextShot(token)
+                    scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
                 }
             },
             mainHandler,
         )
 
         if (!dispatched) {
-            scheduleNextShot(token)
+            scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
         }
     }
 
-    private fun handlePostShotSkills(token: Int, width: Float, height: Float) {
-        val shouldRepair = shotCount % 8 == 0
-        val shouldBlueSkill = shotCount % 14 == 0
+    private fun buildPostShotTapQueue(
+        width: Float,
+        height: Float,
+        detection: DetectionResult?,
+        primaryTargetNormX: Float?,
+    ): ArrayDeque<Pair<Float, Float>> {
+        val queue = ArrayDeque<Pair<Float, Float>>()
+        val now = SystemClock.elapsedRealtime()
 
-        when {
-            shouldRepair && shouldBlueSkill -> {
-                val (rx, ry) = BallisticSolver.repairPoint(width, height)
-                dispatchTap(rx, ry, width, height, token) {
-                    val (bx, by) = BallisticSolver.blueSkillPoint(width, height)
-                    dispatchTap(bx, by, width, height, token) {
-                        scheduleNextShot(token)
-                    }
-                }
-            }
-            shouldRepair -> {
-                val (rx, ry) = BallisticSolver.repairPoint(width, height)
-                dispatchTap(rx, ry, width, height, token) {
-                    scheduleNextShot(token)
-                }
-            }
-            shouldBlueSkill -> {
-                val (bx, by) = BallisticSolver.blueSkillPoint(width, height)
-                dispatchTap(bx, by, width, height, token) {
-                    scheduleNextShot(token)
-                }
-            }
-            else -> scheduleNextShot(token)
+        val lowHealth = detection != null &&
+            detection.enemyCount > 0 &&
+            detection.towerHealthRatio < REPAIR_HEALTH_THRESHOLD
+        if (lowHealth || shotCount % 8 == 0) {
+            queue.addLast(BallisticSolver.repairPoint(width, height))
         }
+
+        if (detection != null) {
+            val dangerouslyClose = primaryTargetNormX != null && primaryTargetNormX < DANGER_CLOSE_X_RATIO
+            if ((detection.enemyCount >= 2 || dangerouslyClose) &&
+                (now - lastBlueSkillTimeMs >= BLUE_SKILL_COOLDOWN_MS)
+            ) {
+                lastBlueSkillTimeMs = now
+                queue.addLast(BallisticSolver.blueSkillPoint(width, height))
+            }
+
+            if (detection.enemyCount >= 3 &&
+                (now - lastRedSkillTimeMs >= RED_SKILL_COOLDOWN_MS)
+            ) {
+                lastRedSkillTimeMs = now
+                queue.addLast(BallisticSolver.redSkillPoint(width, height))
+            }
+        } else if (shotCount % 14 == 0) {
+            queue.addLast(BallisticSolver.blueSkillPoint(width, height))
+        }
+
+        return queue
     }
 
-    private fun dispatchTap(
-        x: Float,
-        y: Float,
+    private fun dispatchTapQueue(
+        queue: ArrayDeque<Pair<Float, Float>>,
         width: Float,
         height: Float,
         token: Int,
-        onFinished: () -> Unit,
+        onAllFinished: () -> Unit,
     ) {
         if (!isRunning || token != activeSequenceToken) return
+        if (queue.isEmpty()) {
+            onAllFinished()
+            return
+        }
 
+        val (x, y) = queue.removeFirst()
         val path = Path().apply {
             moveTo(x.coerceIn(1f, width - 1f), y.coerceIn(1f, height - 1f))
         }
@@ -577,33 +798,28 @@ class CatapultAccessibilityService : AccessibilityService() {
             gesture,
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (isRunning && token == activeSequenceToken) {
-                        onFinished()
-                    }
+                    dispatchTapQueue(queue, width, height, token, onAllFinished)
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (isRunning && token == activeSequenceToken) {
-                        onFinished()
-                    }
+                    dispatchTapQueue(queue, width, height, token, onAllFinished)
                 }
             },
             mainHandler,
         )
 
-        if (!dispatched && isRunning && token == activeSequenceToken) {
-            onFinished()
+        if (!dispatched) {
+            dispatchTapQueue(queue, width, height, token, onAllFinished)
         }
     }
 
-    private fun scheduleNextShot(token: Int) {
+    private fun scheduleNextCycle(token: Int, delayMs: Long) {
         if (!isRunning || token != activeSequenceToken) return
         mainHandler.removeCallbacksAndMessages(null)
-        val delayMs = cooldownOptionsMs[cooldownIndex]
         mainHandler.postDelayed(
             {
                 if (isRunning && token == activeSequenceToken) {
-                    executeNextShot(token)
+                    runAutomationCycle(token)
                 }
             },
             delayMs,
@@ -612,4 +828,15 @@ class CatapultAccessibilityService : AccessibilityService() {
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val IDLE_RESCAN_DELAY_MS = 650L
+        private const val EXPLORATORY_SWEEP_INTERVAL = 6
+        private const val SAME_TARGET_TOLERANCE_X = 0.055f
+        private const val SAME_TARGET_TOLERANCE_Y = 0.065f
+        private const val REPAIR_HEALTH_THRESHOLD = 0.65f
+        private const val DANGER_CLOSE_X_RATIO = 0.54f
+        private const val BLUE_SKILL_COOLDOWN_MS = 10_000L
+        private const val RED_SKILL_COOLDOWN_MS = 12_000L
+    }
 }

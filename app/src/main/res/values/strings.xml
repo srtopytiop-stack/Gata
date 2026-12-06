@@ -11,16 +11,17 @@
     <string name="service_status_hint_disabled">فعّل خدمة CatapultAutoBot من إعدادات إمكانية الوصول لإظهار شريط التحكم العائم.</string>
     <string name="open_accessibility_settings">فتح إعدادات إمكانية الوصول</string>
 
-    <string name="features_section_title">قدرات الشريط العائم</string>
-    <string name="feature_ballistic_title">حلّال المقذوفات الفيزيائي</string>
-    <string name="feature_ballistic_desc" formatted="false">يحسب متجه السحب من نقطة الارتكاز بدقة مع اهتزاز دقيق ±0.6% للأهداف الأرضية والطائرة.</string>
-    <string name="feature_skills_title">تفعيل المهارات تلقائياً</string>
-    <string name="feature_skills_desc">ينفذ نقرة الإصلاح كل 8 طلقات والمهارة الزرقاء كل 14 طلقة بتسلسل إيماءات متزامن.</string>
+    <string name="features_section_title">قدرات الرؤية الذكية والشريط العائم</string>
+    <string name="feature_ballistic_title">رؤية حاسوبية وتصحيح ذاتي</string>
+    <string name="feature_ballistic_desc" formatted="false">يلتقط الشاشة ويكتشف الأعداء والمنجنيق مع تجاهل البوابات، ويصحح المدى تلقائياً عند الإخفاق مع معايرة ±0.6%.</string>
+    <string name="feature_skills_title">إدارة المهارات وصحة البرج</string>
+    <string name="feature_skills_desc" formatted="false">يفعّل الإصلاح عند انخفاض الصحة عن 65% أو كل 8 طلقات، والمهارة الزرقاء والحمراء تلقائياً حسب الخطر.</string>
     <string name="feature_calibration_title">معايرة القوة والسرعة</string>
-    <string name="feature_calibration_desc" formatted="false">تحكم فوري في القوة (75%–130%) وسرعة الإطلاق (1.0s / 1.4s / 1.9s) مع إمكانية الطي والسحب.</string>
+    <string name="feature_calibration_desc" formatted="false">أوضاع (ذكي/شامل/أرضي/طائر)، عداد أعداء حي، ومعايرة القوة (75%–130%) وسرعة الإطلاق (1.0s/1.4s/1.9s).</string>
 
     <string name="overlay_play">▶ تشغيل</string>
     <string name="overlay_pause">⏸ إيقاف</string>
+    <string name="overlay_mode_smart">🎯 ذكي</string>
     <string name="overlay_mode_all">🎯 شامل</string>
     <string name="overlay_mode_ground">🎯 أرضي</string>
     <string name="overlay_mode_air">🎯 طائر</string>
