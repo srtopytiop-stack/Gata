@@ -7,9 +7,12 @@ import kotlin.math.min
 data class VisionTargetCandidate(
     val normX: Float,
     val normY: Float,
+    val aimNormX: Float = normX,
+    val aimNormY: Float = normY,
     val isAirPlatform: Boolean,
     val hasPairedCart: Boolean,
     val hasMotion: Boolean,
+    val confidence: Float = 0.7f,
     val threatScore: Float,
     val pointCount: Int,
 )
@@ -18,6 +21,16 @@ data class VisionDetectionResult(
     val targets: List<VisionTargetCandidate>,
     val enemyCount: Int,
     val towerHealthRatio: Float,
+    val frameSequence: Long = 0L,
+    val timestampMs: Long = 0L,
+    val processingTimeMs: Long = 0L,
+)
+
+data class ImpactCandidateBlob(
+    val normX: Float,
+    val normY: Float,
+    val isExplosion: Boolean,
+    val pointCount: Int,
 )
 
 data class VisionImpactResult(
@@ -26,6 +39,9 @@ data class VisionImpactResult(
     val isExplosion: Boolean,
     val isMovingBoulder: Boolean,
     val enemyDisappeared: Boolean,
+    val enemyPresenceScore: Float = if (enemyDisappeared) 0f else 1f,
+    val explosionCandidates: List<ImpactCandidateBlob> = emptyList(),
+    val boulderCandidates: List<ImpactCandidateBlob> = emptyList(),
 )
 
 object VisionEngine {
@@ -55,6 +71,7 @@ object VisionEngine {
     private const val MIN_DARK_CLUSTER_POINTS = 3
     private const val MIN_CART_CLUSTER_POINTS = 3
     private const val PORTAL_CYAN_THRESHOLD_COUNT = 3
+    private const val STATIC_GROUND_ENEMY_MIN_X = 0.49f
 
     private const val MIN_EXPLOSION_POINTS = 3
     private const val MIN_BOULDER_POINTS = 2
@@ -71,7 +88,7 @@ object VisionEngine {
     private var rollingBgLuma: IntArray? = null
     private var motionDecayFrames: ByteArray? = null
 
-    // Previous frame luma for rapid (~60ms) projectile motion differencing
+    // Previous frame luma for rapid (~33-60ms) projectile motion differencing
     private var prevImpactW = 0
     private var prevImpactH = 0
     private var prevImpactLuma: IntArray? = null
@@ -140,11 +157,18 @@ object VisionEngine {
 
     @Synchronized
     fun detectEnemies(frame: CapturedFrame): VisionDetectionResult {
+        val startNs = System.nanoTime()
         val width = frame.width
         val height = frame.height
         val pixels = frame.argbPixels
         if (width <= 0 || height <= 0 || pixels.size < width * height) {
-            return VisionDetectionResult(emptyList(), 0, 1.0f)
+            return VisionDetectionResult(
+                targets = emptyList(),
+                enemyCount = 0,
+                towerHealthRatio = 1.0f,
+                frameSequence = frame.frameSequence,
+                timestampMs = frame.timestampMs,
+            )
         }
 
         val scanLeft = (width * ENEMY_X_MIN_RATIO).toInt().coerceIn(0, width - 1)
@@ -201,7 +225,7 @@ object VisionEngine {
                     prevLuma[roiIdx] = luma
                     bgLuma[roiIdx] = luma
                     decay[roiIdx] = 0
-                    isMoving = true
+                    isMoving = false
                 } else {
                     val frameDiff = abs(luma - prevLuma[roiIdx])
                     val bgDiff = abs(luma - bgLuma[roiIdx])
@@ -213,8 +237,8 @@ object VisionEngine {
                     }
                     isMoving = decay[roiIdx] > 0
                     prevLuma[roiIdx] = luma
-                    // Do not absorb deep-black silhouettes quickly into background
-                    if (!isDeepBlack && !activeMotion) {
+                    // Never absorb deep black stickman or warm cart pixels into the static background model
+                    if (!isDeepBlack && !isCart && !activeMotion) {
                         bgLuma[roiIdx] = (bgLuma[roiIdx] * 15 + luma) ushr 4
                     }
                 }
@@ -234,40 +258,42 @@ object VisionEngine {
         consolidateClusters(cartClusters, mergeRadiusX, mergeRadiusY)
 
         val minFootprintPx = max(step, (min(width, height) * 0.011f).toInt())
-
         val validCarts = cartClusters.filter {
             it.pointCount >= MIN_CART_CLUSTER_POINTS &&
                 (it.width >= minFootprintPx || it.height >= minFootprintPx)
         }
 
-        val validDark = darkClusters.filter { cluster ->
-            val bigEnough = cluster.pointCount >= MIN_DARK_CLUSTER_POINTS &&
-                (cluster.width >= minFootprintPx || cluster.height >= minFootprintPx)
-            val motionOk = !hasBaseline || cluster.movingPoints > 0
-            bigEnough && motionOk && !hasPortalCyanRing(
-                pixels = pixels,
-                frameW = width,
-                frameH = height,
-                cluster = cluster,
-                ringMarginX = max(8, (width * 0.016f).toInt()),
-                ringMarginY = max(8, (height * 0.026f).toInt()),
-                step = max(2, step / 2),
-            )
-        }
-
+        val maxDarkSpanX = (width * 0.14f).toInt().coerceAtLeast(24)
         val candidates = buildRankedCandidates(
-            darkClusters = validDark,
+            darkClusters = darkClusters.filter { cluster ->
+                val bigEnough = cluster.pointCount >= MIN_DARK_CLUSTER_POINTS &&
+                    (cluster.width >= minFootprintPx || cluster.height >= minFootprintPx)
+                val notHorizonSpan = cluster.width <= maxDarkSpanX
+                bigEnough && notHorizonSpan && !hasPortalCyanRing(
+                    pixels = pixels,
+                    frameW = width,
+                    frameH = height,
+                    cluster = cluster,
+                    ringMarginX = max(8, (width * 0.016f).toInt()),
+                    ringMarginY = max(8, (height * 0.026f).toInt()),
+                    step = max(2, step / 2),
+                )
+            },
             cartClusters = validCarts,
             width = width,
             height = height,
         )
 
         val healthRatio = estimateTowerHealthRatio(pixels, width, height)
+        val processingMs = (System.nanoTime() - startNs) / 1_000_000L
 
         return VisionDetectionResult(
             targets = candidates,
             enemyCount = candidates.size,
             towerHealthRatio = healthRatio,
+            frameSequence = frame.frameSequence,
+            timestampMs = frame.timestampMs,
+            processingTimeMs = processingMs,
         )
     }
 
@@ -346,41 +372,104 @@ object VisionEngine {
         consolidateClusters(explosionClusters, mergeRadiusX, mergeRadiusY)
         consolidateClusters(boulderClusters, mergeRadiusX, mergeRadiusY)
 
-        val validExplosion = explosionClusters
+        val validExplosions = explosionClusters
             .filter { it.pointCount >= MIN_EXPLOSION_POINTS }
-            .maxByOrNull { it.pointCount }
+            .sortedByDescending { it.pointCount }
+            .map {
+                ImpactCandidateBlob(
+                    normX = (it.centerX / width).coerceIn(0f, 1f),
+                    normY = (it.centerY / height).coerceIn(0f, 1f),
+                    isExplosion = true,
+                    pointCount = it.pointCount,
+                )
+            }
 
         val maxBoulderW = (width * MAX_BOULDER_WIDTH_RATIO).toInt().coerceAtLeast(16)
         val maxBoulderH = (height * MAX_BOULDER_HEIGHT_RATIO).toInt().coerceAtLeast(16)
-        val validBoulder = boulderClusters
+        val validBoulders = boulderClusters
             .filter {
                 it.pointCount in MIN_BOULDER_POINTS..MAX_BOULDER_POINTS &&
                     it.width <= maxBoulderW &&
                     it.height <= maxBoulderH
             }
-            .maxByOrNull { it.centerX }
+            .sortedByDescending { it.pointCount }
+            .map {
+                ImpactCandidateBlob(
+                    normX = (it.centerX / width).coerceIn(0f, 1f),
+                    normY = (it.centerY / height).coerceIn(0f, 1f),
+                    isExplosion = false,
+                    pointCount = it.pointCount,
+                )
+            }
 
-        val chosen = validExplosion ?: validBoulder
-        val impactX = chosen?.let { (it.centerX / width).coerceIn(0f, 1f) }
-        val impactY = chosen?.let { (it.centerY / height).coerceIn(0f, 1f) }
+        val primaryExplosion = validExplosions.firstOrNull()
+        val primaryBoulder = validBoulders.maxByOrNull { it.normX }
+        val chosen = primaryExplosion ?: primaryBoulder
 
-        val enemyDisappeared = if (targetNormX != null && targetNormY != null) {
-            isEnemyDisappearedAt(pixels, width, height, targetNormX, targetNormY)
+        val presenceScore = if (targetNormX != null && targetNormY != null) {
+            measureEnemyPresenceAt(pixels, width, height, targetNormX, targetNormY)
         } else {
-            false
+            1.0f
         }
+        val enemyDisappeared = (targetNormX != null && targetNormY != null) && presenceScore <= 0.15f
 
         return VisionImpactResult(
-            impactX = impactX,
-            impactY = impactY,
-            isExplosion = validExplosion != null,
-            isMovingBoulder = validExplosion == null && validBoulder != null,
+            impactX = chosen?.normX,
+            impactY = chosen?.normY,
+            isExplosion = primaryExplosion != null,
+            isMovingBoulder = primaryExplosion == null && primaryBoulder != null,
             enemyDisappeared = enemyDisappeared,
+            enemyPresenceScore = presenceScore,
+            explosionCandidates = validExplosions,
+            boulderCandidates = validBoulders,
         )
     }
 
+    fun measureEnemyPresenceAt(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        targetNormX: Float,
+        targetNormY: Float,
+    ): Float {
+        if (width <= 0 || height <= 0 || pixels.size < width * height) return 0f
+        val cx = (targetNormX * width).toInt()
+        val cy = (targetNormY * height).toInt()
+        val rx = (width * 0.045f).toInt().coerceAtLeast(10)
+        val ry = (height * 0.065f).toInt().coerceAtLeast(10)
+
+        val left = (cx - rx).coerceIn(0, width - 1)
+        val right = (cx + rx).coerceIn(left + 1, width)
+        val top = (cy - ry).coerceIn(0, height - 1)
+        val bottom = (cy + ry).coerceIn(top + 1, height)
+
+        val step = max(2, width / 480)
+        var darkCount = 0
+        var cartCount = 0
+        var y = top
+        while (y < bottom) {
+            val row = y * width
+            var x = left
+            while (x < right) {
+                val pixel = pixels[row + x]
+                val r = (pixel ushr 16) and 0xFF
+                val g = (pixel ushr 8) and 0xFF
+                val b = pixel and 0xFF
+                if (isDeepBlackStickmanPixel(r, g, b)) {
+                    darkCount++
+                } else if (isWarmBrownCartPixel(r, g, b)) {
+                    cartCount++
+                }
+                x += step
+            }
+            y += step
+        }
+        if (darkCount < 3 && cartCount < 4) return 0f
+        return ((darkCount * 0.12f) + (cartCount * 0.06f)).coerceIn(0f, 1f)
+    }
+
     internal fun isDeepBlackStickmanPixel(r: Int, g: Int, b: Int): Boolean =
-        r < 35 && g < 35 && b < 35
+        r < 38 && g < 38 && b < 38
 
     internal fun isWarmBrownCartPixel(r: Int, g: Int, b: Int): Boolean =
         r > 95 && g in 55..135 && b < 65 && (r - b) > 40
@@ -396,47 +485,6 @@ object VisionEngine {
         val maxC = max(r, max(g, b))
         val minC = min(r, min(g, b))
         return (maxC - minC) <= 22
-    }
-
-    private fun isEnemyDisappearedAt(
-        pixels: IntArray,
-        width: Int,
-        height: Int,
-        targetNormX: Float,
-        targetNormY: Float,
-    ): Boolean {
-        val cx = (targetNormX * width).toInt()
-        val cy = (targetNormY * height).toInt()
-        val rx = (width * 0.045f).toInt().coerceAtLeast(10)
-        val ry = (height * 0.065f).toInt().coerceAtLeast(10)
-
-        val left = (cx - rx).coerceIn(0, width - 1)
-        val right = (cx + rx).coerceIn(left + 1, width)
-        val top = (cy - ry).coerceIn(0, height - 1)
-        val bottom = (cy + ry).coerceIn(top + 1, height)
-
-        val step = max(2, width / 480)
-        var darkCount = 0
-        var y = top
-        while (y < bottom) {
-            val row = y * width
-            var x = left
-            while (x < right) {
-                val pixel = pixels[row + x]
-                if (isDeepBlackStickmanPixel(
-                        (pixel ushr 16) and 0xFF,
-                        (pixel ushr 8) and 0xFF,
-                        pixel and 0xFF,
-                    )
-                ) {
-                    darkCount++
-                    if (darkCount >= 3) return false
-                }
-                x += step
-            }
-            y += step
-        }
-        return true
     }
 
     private fun hasPortalCyanRing(
@@ -508,28 +556,49 @@ object VisionEngine {
             }
 
             val hasPairedCart = pairedIdx >= 0
+            val bodyNormX = (dark.centerX / width).coerceIn(0f, 1f)
+            val bodyNormY = (dark.centerY / height).coerceIn(0f, 1f)
+            val isAirPlatform = bodyNormY < AIR_PLATFORM_THRESHOLD_Y
+            var hasMotion = dark.movingPoints > 0
+
+            // Structural guard for lone static dark clusters:
+            // Reject static tower-side perimeter blocks/fences (normX < 0.49 without cart/motion/air platform)
+            // and flat horizontal props (width > height * 1.35) unless moving or paired with a cart.
+            if (!hasPairedCart && !hasMotion && !isAirPlatform) {
+                val isSlenderStickman = dark.height >= dark.width * 1.10f && dark.width <= width * 0.06f
+                if (bodyNormX < STATIC_GROUND_ENEMY_MIN_X || !isSlenderStickman) {
+                    continue
+                }
+            }
+
             val aimX: Float
             val aimY: Float
             val totalPoints: Int
-            var hasMotion = dark.movingPoints > 0
 
             if (hasPairedCart) {
                 usedCarts[pairedIdx] = true
                 val cart = cartClusters[pairedIdx]
                 hasMotion = hasMotion || cart.movingPoints > 0
-                aimX = ((dark.centerX * 0.6f + cart.centerX * 0.4f) / width).coerceIn(0f, 1f)
-                aimY = ((dark.centerY * 0.65f + cart.centerY * 0.35f) / height).coerceIn(0f, 1f)
+                // Aim at the stickman torso/cart upper rim junction (avoids empty space above head & wheels below)
+                val torsoY = dark.minY + dark.height * 0.62f
+                val cartRimY = cart.minY + cart.height * 0.25f
+                aimX = ((dark.centerX * 0.65f + cart.centerX * 0.35f) / width).coerceIn(0f, 1f)
+                aimY = ((torsoY * 0.65f + cartRimY * 0.35f) / height).coerceIn(0f, 1f)
                 totalPoints = dark.pointCount + cart.pointCount
             } else {
-                aimX = (dark.centerX / width).coerceIn(0f, 1f)
-                aimY = (dark.centerY / height).coerceIn(0f, 1f)
+                // Aim at lower torso / center of action rather than raw top-heavy center-of-mass
+                val lowerTorsoY = dark.minY + dark.height * 0.56f
+                aimX = bodyNormX
+                aimY = (lowerTorsoY / height).coerceIn(0f, 1f)
                 totalPoints = dark.pointCount
             }
 
             candidates.add(
                 createCandidate(
-                    normX = aimX,
-                    normY = aimY,
+                    normX = bodyNormX,
+                    normY = bodyNormY,
+                    aimNormX = aimX,
+                    aimNormY = aimY,
                     hasPairedCart = hasPairedCart,
                     hasMotion = hasMotion,
                     pointCount = totalPoints,
@@ -540,13 +609,19 @@ object VisionEngine {
         for (cIdx in cartClusters.indices) {
             if (!usedCarts[cIdx]) {
                 val cart = cartClusters[cIdx]
-                if (cart.movingPoints > 0) {
+                // Accept moving lone carts OR substantial carts inside enemy playfield
+                val cartNormX = (cart.centerX / width).coerceIn(0f, 1f)
+                val cartNormY = (cart.centerY / height).coerceIn(0f, 1f)
+                if (cart.movingPoints > 0 || (cart.pointCount >= 6 && cartNormX >= STATIC_GROUND_ENEMY_MIN_X)) {
+                    val cartUpperAimY = ((cart.minY + cart.height * 0.30f) / height).coerceIn(0f, 1f)
                     candidates.add(
                         createCandidate(
-                            normX = (cart.centerX / width).coerceIn(0f, 1f),
-                            normY = (cart.centerY / height).coerceIn(0f, 1f),
+                            normX = cartNormX,
+                            normY = cartNormY,
+                            aimNormX = cartNormX,
+                            aimNormY = cartUpperAimY,
                             hasPairedCart = false,
-                            hasMotion = true,
+                            hasMotion = cart.movingPoints > 0,
                             pointCount = cart.pointCount,
                         ),
                     )
@@ -560,6 +635,8 @@ object VisionEngine {
     private fun createCandidate(
         normX: Float,
         normY: Float,
+        aimNormX: Float,
+        aimNormY: Float,
         hasPairedCart: Boolean,
         hasMotion: Boolean,
         pointCount: Int,
@@ -571,12 +648,21 @@ object VisionEngine {
         val motionBonus = if (hasMotion) 120f else 0f
         val densityBonus = min(pointCount, 40) * 2f
 
+        val baseConf = 0.42f +
+            (if (hasPairedCart) 0.28f else 0f) +
+            (if (isAirPlatform) 0.14f else 0f) +
+            (if (hasMotion) 0.10f else 0f) +
+            (min(pointCount, 24) / 24f) * 0.16f
+
         return VisionTargetCandidate(
             normX = normX,
             normY = normY,
+            aimNormX = aimNormX,
+            aimNormY = aimNormY,
             isAirPlatform = isAirPlatform,
             hasPairedCart = hasPairedCart,
             hasMotion = hasMotion,
+            confidence = baseConf.coerceIn(0.30f, 0.98f),
             threatScore = pairedBonus + proximityBonus + platformBonus + motionBonus + densityBonus,
             pointCount = pointCount,
         )

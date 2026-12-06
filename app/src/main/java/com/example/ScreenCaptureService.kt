@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -41,6 +42,14 @@ class ScreenCaptureService : Service() {
     private var captureDensityDpi = DisplayMetrics.DENSITY_DEFAULT
     private var lastFrameProcessElapsedMs = 0L
 
+    // Adaptive frame-rate controller: starts at 30 FPS (33ms) and backs off under CPU/RAM pressure
+    @Volatile
+    private var adaptiveFrameIntervalMs = TARGET_30FPS_INTERVAL_MS
+    private var slowFrameStreak = 0
+    private var fastFrameStreak = 0
+    private var activityManager: ActivityManager? = null
+    private val memoryInfo = ActivityManager.MemoryInfo()
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             stopCaptureAndSelf()
@@ -51,6 +60,7 @@ class ScreenCaptureService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         createNotificationChannel()
     }
 
@@ -119,6 +129,9 @@ class ScreenCaptureService : Service() {
         captureThread = thread
         captureHandler = handler
         mediaProjection = projection
+        adaptiveFrameIntervalMs = TARGET_30FPS_INTERVAL_MS
+        slowFrameStreak = 0
+        fastFrameStreak = 0
         projection.registerCallback(projectionCallback, handler)
 
         setupVirtualDisplay(projection, handler)
@@ -148,15 +161,16 @@ class ScreenCaptureService : Service() {
         captureHeight = h
         captureDensityDpi = dpi
 
-        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
         reader.setOnImageAvailableListener(
             { r ->
                 val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                 try {
                     val now = SystemClock.elapsedRealtime()
-                    if (now - lastFrameProcessElapsedMs >= MIN_FRAME_INTERVAL_MS) {
+                    if (now - lastFrameProcessElapsedMs >= adaptiveFrameIntervalMs) {
                         lastFrameProcessElapsedMs = now
-                        ScreenCaptureManager.updateFromRgbaImage(image)
+                        val processMs = ScreenCaptureManager.updateFromRgbaImage(image)
+                        adjustCaptureCadence(processMs)
                     }
                 } finally {
                     image.close()
@@ -178,6 +192,39 @@ class ScreenCaptureService : Service() {
         )
     }
 
+    private fun adjustCaptureCadence(processMs: Long) {
+        var lowMem = false
+        activityManager?.let { am ->
+            am.getMemoryInfo(memoryInfo)
+            lowMem = memoryInfo.lowMemory
+        }
+
+        if (lowMem || processMs > CPU_PRESSURE_MS) {
+            slowFrameStreak++
+            fastFrameStreak = 0
+            if (slowFrameStreak >= 3) {
+                adaptiveFrameIntervalMs = when (adaptiveFrameIntervalMs) {
+                    TARGET_30FPS_INTERVAL_MS -> FALLBACK_20FPS_INTERVAL_MS
+                    else -> FALLBACK_15FPS_INTERVAL_MS
+                }
+                slowFrameStreak = 0
+            }
+        } else if (processMs <= CPU_HEADROOM_MS) {
+            fastFrameStreak++
+            slowFrameStreak = 0
+            if (fastFrameStreak >= 20 && adaptiveFrameIntervalMs > TARGET_30FPS_INTERVAL_MS) {
+                adaptiveFrameIntervalMs = when (adaptiveFrameIntervalMs) {
+                    FALLBACK_15FPS_INTERVAL_MS -> FALLBACK_20FPS_INTERVAL_MS
+                    else -> TARGET_30FPS_INTERVAL_MS
+                }
+                fastFrameStreak = 0
+            }
+        } else {
+            slowFrameStreak = 0
+            fastFrameStreak = 0
+        }
+    }
+
     private fun computeDownscaledCaptureMetrics(): Triple<Int, Int, Int> {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dpi = resources.displayMetrics.densityDpi
@@ -191,7 +238,7 @@ class ScreenCaptureService : Service() {
             dm.widthPixels to dm.heightPixels
         }
 
-        // Downscale 2x for ultra-fast ~20 FPS CPU analysis
+        // Downscale 2x for ultra-fast ~30 FPS CPU analysis
         val downW = max(2, rawW / 2)
         val downH = max(2, rawH / 2)
         val downDpi = max(DisplayMetrics.DENSITY_LOW, dpi / 2)
@@ -247,7 +294,11 @@ class ScreenCaptureService : Service() {
     companion object {
         private const val CHANNEL_ID = "catapult_screen_capture"
         private const val NOTIFICATION_ID = 4102
-        private const val MIN_FRAME_INTERVAL_MS = 48L // ~20 FPS ceiling
+        private const val TARGET_30FPS_INTERVAL_MS = 33L
+        private const val FALLBACK_20FPS_INTERVAL_MS = 50L
+        private const val FALLBACK_15FPS_INTERVAL_MS = 66L
+        private const val CPU_PRESSURE_MS = 24L
+        private const val CPU_HEADROOM_MS = 12L
         private const val EXTRA_RESULT_CODE = "extra_result_code"
         private const val EXTRA_RESULT_DATA = "extra_result_data"
         private const val ACTION_STOP = "com.example.action.STOP_SCREEN_CAPTURE"

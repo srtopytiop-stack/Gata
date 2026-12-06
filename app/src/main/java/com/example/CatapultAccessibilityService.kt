@@ -13,7 +13,6 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Display
@@ -36,11 +35,16 @@ import kotlin.math.min
 class CatapultAccessibilityService : AccessibilityService() {
 
     private lateinit var windowManager: WindowManager
+    private lateinit var botController: AutonomousBotController
     private val mainHandler = Handler(Looper.getMainLooper())
     private val visionExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private var rootOverlay: LinearLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+
+    private var telemetryPanelView: TextView? = null
+    private var telemetryPanelParams: WindowManager.LayoutParams? = null
+    private var isTelemetryVisible = false
 
     private var targetMarkerView: TextView? = null
     private var targetMarkerParams: WindowManager.LayoutParams? = null
@@ -52,6 +56,7 @@ class CatapultAccessibilityService : AccessibilityService() {
     private lateinit var modeView: TextView
     private lateinit var enemyCountView: TextView
     private lateinit var learnedFactorView: TextView
+    private lateinit var telemetryToggleView: TextView
     private lateinit var resetCalibrationView: TextView
     private lateinit var powerMinusView: TextView
     private lateinit var powerValueView: TextView
@@ -67,29 +72,12 @@ class CatapultAccessibilityService : AccessibilityService() {
     private var isCollapsed = false
     private var targetMode = TargetMode.SMART
     private var powerPercent = BallisticSolver.DEFAULT_POWER_PERCENT
-    private val cooldownOptionsMs = longArrayOf(1400L, 1000L, 1900L)
-    private val cooldownLabels = arrayOf("1.4s", "1.0s", "1.9s")
+    private val cooldownOptionsMs = longArrayOf(1100L, 800L, 1600L)
+    private val cooldownLabels = arrayOf("1.1s", "0.8s", "1.6s")
     private var cooldownIndex = 0
     private var shotCount = 0
     private var activeSequenceToken = 0
-
-    // Short-term target tracking memory
-    private var lastTargetNormX: Float? = null
-    private var lastTargetNormY: Float? = null
-    private var consecutiveMisses = 0
-    private var adaptiveOffset = 1.0f
-    private val bracketOffsets = floatArrayOf(0.04f, -0.04f, 0.08f, -0.08f)
-    private var emptyScanCount = 0
-
-    // Consecutive-frame impact tracking state
-    private var shotBestImpactX: Float? = null
-    private var shotBestImpactY: Float? = null
-    private var shotSawExplosion = false
-    private var shotEnemyDisappeared = false
-
-    // Skill cooldown tracking (elapsedRealtime)
-    private var lastBlueSkillTimeMs = 0L
-    private var lastRedSkillTimeMs = 0L
+    private var lastFlightFrameSeqSeen = -1L
 
     private var landscapeWidth = 1920
     private var landscapeHeight = 1080
@@ -99,15 +87,17 @@ class CatapultAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        botController = AutonomousBotController(applicationContext)
         SpatialMemorySolver.loadGrid(this)
         BallisticSolver.loadCalibration(this)
         updateScreenBounds()
         createVisualMarkers()
+        createTelemetryHudPanel()
         createFloatingControlBar()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Vision + spatial automation is controlled directly via the floating control bar.
+        // Controlled via autonomous vision loop and floating bar.
     }
 
     override fun onInterrupt() {
@@ -118,6 +108,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         super.onConfigurationChanged(newConfig)
         updateScreenBounds()
         clampOverlayToScreen()
+        clampTelemetryPanelToScreen()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -135,10 +126,13 @@ class CatapultAccessibilityService : AccessibilityService() {
         stopAutomation()
         mainHandler.removeCallbacksAndMessages(null)
         rootOverlay?.let { view -> runCatching { windowManager.removeView(view) } }
+        telemetryPanelView?.let { view -> runCatching { windowManager.removeView(view) } }
         targetMarkerView?.let { view -> runCatching { windowManager.removeView(view) } }
         impactMarkerView?.let { view -> runCatching { windowManager.removeView(view) } }
         rootOverlay = null
         layoutParams = null
+        telemetryPanelView = null
+        telemetryPanelParams = null
         targetMarkerView = null
         targetMarkerParams = null
         impactMarkerView = null
@@ -213,12 +207,120 @@ class CatapultAccessibilityService : AccessibilityService() {
         impactMarkerParams = iParams
     }
 
+    private fun createTelemetryHudPanel() {
+        if (telemetryPanelView != null) return
+        val tv = TextView(this).apply {
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = createPillDrawable(
+                fillColor = Color.parseColor("#D90B111C"),
+                strokeColor = Color.parseColor("#38BDF8"),
+                cornerRadiusDp = 10f,
+                strokeWidthDp = 1f,
+            )
+            visibility = View.GONE
+            text = "GATA AI HUD — READY"
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.LEFT
+            x = dp(12)
+            y = dp(64)
+        }
+        telemetryPanelView = tv
+        telemetryPanelParams = params
+        windowManager.addView(tv, params)
+    }
+
+    private fun refreshTelemetryHud() {
+        if (!isTelemetryVisible) return
+        val panel = telemetryPanelView ?: return
+        val snap = botController.telemetry.value
+        val fpsTxt = String.format(Locale.US, "%.0f", snap.fps)
+        val confTxt = "${(snap.targetConfidence * 100).toInt()}%"
+        val tgtCoord = if (snap.currentTargetId >= 0) {
+            String.format(Locale.US, "#%d (%.2f,%.2f)", snap.currentTargetId, snap.targetNormX, snap.targetNormY)
+        } else {
+            "NONE"
+        }
+        val pullTxt = String.format(Locale.US, "%.3fH", snap.pullRadiusH)
+        val angTxt = String.format(Locale.US, "%.1f°", snap.angleDeg)
+        val hitPct = String.format(Locale.US, "%.0f%%", snap.hitRatePercent)
+        val deltaTxt = String.format(Locale.US, "%+.4f", snap.lastCalibrationDelta)
+        val hpTxt = "${(snap.towerHealthRatio * 100).toInt()}%"
+
+        panel.text = buildString {
+            append("FPS:").append(fpsTxt)
+            append(" | ").append(snap.botState.label)
+            append(" | ").append(snap.decisionCycleMs).append("ms")
+            append(" | HP:").append(hpTxt)
+            append('\n')
+            append("EN:").append(snap.enemyCount)
+            append(" | TGT:").append(tgtCoord)
+            append(" C:").append(confTxt)
+            append('\n')
+            append("PULL:").append(pullTxt)
+            append(" ANG:").append(angTxt)
+            append(" | H:").append(snap.confirmedHits)
+            append("/M:").append(snap.confirmedMisses)
+            append(" (").append(hitPct).append(")")
+            append('\n')
+            append("ERR:").append(snap.lastErrorText)
+            append(" Δ:").append(deltaTxt)
+            append(" | ").append(snap.learningStatus)
+        }
+    }
+
+    private fun clampTelemetryPanelToScreen() {
+        val panel = telemetryPanelView ?: return
+        val lp = telemetryPanelParams ?: return
+        panel.post {
+            val w = max(1, panel.width)
+            val h = max(1, panel.height)
+            lp.x = lp.x.coerceIn(0, max(0, currentBoundsWidth - w))
+            lp.y = lp.y.coerceIn(0, max(0, currentBoundsHeight - h))
+            runCatching { windowManager.updateViewLayout(panel, lp) }
+        }
+    }
+
+    private fun toggleTelemetryPanel() {
+        isTelemetryVisible = !isTelemetryVisible
+        telemetryPanelView?.visibility = if (isTelemetryVisible) View.VISIBLE else View.GONE
+        if (::telemetryToggleView.isInitialized) {
+            telemetryToggleView.background = createPillDrawable(
+                fillColor = Color.parseColor(if (isTelemetryVisible) "#12344D" else "#1A2333"),
+                strokeColor = Color.parseColor(if (isTelemetryVisible) "#38BDF8" else "#475569"),
+                cornerRadiusDp = 9f,
+                strokeWidthDp = 1f,
+            )
+        }
+        if (isTelemetryVisible) {
+            refreshTelemetryHud()
+            clampTelemetryPanelToScreen()
+        }
+    }
+
     private fun showTargetMarker(normX: Float, normY: Float) {
         val view = targetMarkerView ?: return
         val params = targetMarkerParams ?: return
+        val (touchX, touchY) = ScreenCaptureManager.normalizedToScreenTouch(
+            normX = normX,
+            normY = normY,
+            screenWidth = landscapeWidth.toFloat(),
+            screenHeight = landscapeHeight.toFloat(),
+        )
         val half = dp(MARKER_SIZE_DP) / 2
-        params.x = ((normX * landscapeWidth).toInt() - half).coerceIn(0, max(0, currentBoundsWidth - half * 2))
-        params.y = ((normY * landscapeHeight).toInt() - half).coerceIn(0, max(0, currentBoundsHeight - half * 2))
+        params.x = (touchX.toInt() - half).coerceIn(0, max(0, currentBoundsWidth - half * 2))
+        params.y = (touchY.toInt() - half).coerceIn(0, max(0, currentBoundsHeight - half * 2))
         view.visibility = View.VISIBLE
         runCatching { windowManager.updateViewLayout(view, params) }
     }
@@ -226,9 +328,15 @@ class CatapultAccessibilityService : AccessibilityService() {
     private fun showImpactMarker(normX: Float, normY: Float) {
         val view = impactMarkerView ?: return
         val params = impactMarkerParams ?: return
+        val (touchX, touchY) = ScreenCaptureManager.normalizedToScreenTouch(
+            normX = normX,
+            normY = normY,
+            screenWidth = landscapeWidth.toFloat(),
+            screenHeight = landscapeHeight.toFloat(),
+        )
         val half = dp(MARKER_SIZE_DP) / 2
-        params.x = ((normX * landscapeWidth).toInt() - half).coerceIn(0, max(0, currentBoundsWidth - half * 2))
-        params.y = ((normY * landscapeHeight).toInt() - half).coerceIn(0, max(0, currentBoundsHeight - half * 2))
+        params.x = (touchX.toInt() - half).coerceIn(0, max(0, currentBoundsWidth - half * 2))
+        params.y = (touchY.toInt() - half).coerceIn(0, max(0, currentBoundsHeight - half * 2))
         view.visibility = View.VISIBLE
         runCatching { windowManager.updateViewLayout(view, params) }
     }
@@ -255,124 +363,22 @@ class CatapultAccessibilityService : AccessibilityService() {
             elevation = dp(8).toFloat()
         }
 
-        dragHandleView = createStyledChip(
-            text = "⋮⋮",
-            bgColor = Color.TRANSPARENT,
-            strokeColor = Color.TRANSPARENT,
-            textColor = Color.parseColor("#94A3B8"),
-            horizontalPaddingDp = 6,
-            bold = true,
-        )
-
-        expandPillView = createStyledChip(
-            text = getString(R.string.overlay_expand),
-            bgColor = Color.parseColor("#1B2638"),
-            strokeColor = Color.parseColor("#F59E0B"),
-            textColor = Color.parseColor("#FDE68A"),
-            horizontalPaddingDp = 9,
-            bold = true,
-        ).apply {
+        dragHandleView = createStyledChip("⋮⋮", Color.TRANSPARENT, Color.TRANSPARENT, Color.parseColor("#94A3B8"), 6, true)
+        expandPillView = createStyledChip(getString(R.string.overlay_expand), Color.parseColor("#1B2638"), Color.parseColor("#F59E0B"), Color.parseColor("#FDE68A"), 9, true).apply {
             visibility = View.GONE
         }
-
-        playPauseView = createStyledChip(
-            text = getString(R.string.overlay_play),
-            bgColor = Color.parseColor("#113227"),
-            strokeColor = Color.parseColor("#10B981"),
-            textColor = Color.parseColor("#6EE7B7"),
-            horizontalPaddingDp = 9,
-            bold = true,
-        )
-
-        modeView = createStyledChip(
-            text = modeLabel(targetMode),
-            bgColor = Color.parseColor("#1A2333"),
-            strokeColor = Color.parseColor("#38BDF8"),
-            textColor = Color.parseColor("#E0F2FE"),
-            horizontalPaddingDp = 8,
-            bold = true,
-        )
-
-        enemyCountView = createStyledChip(
-            text = "👾 0",
-            bgColor = Color.parseColor("#161F2E"),
-            strokeColor = Color.parseColor("#334155"),
-            textColor = Color.parseColor("#94A3B8"),
-            horizontalPaddingDp = 7,
-            bold = true,
-        )
-
-        learnedFactorView = createStyledChip(
-            text = formatLearnedFactor(),
-            bgColor = Color.parseColor("#132238"),
-            strokeColor = Color.parseColor("#0EA5E9"),
-            textColor = Color.parseColor("#7DD3FC"),
-            horizontalPaddingDp = 7,
-            bold = true,
-        )
-
-        resetCalibrationView = createStyledChip(
-            text = "🔄",
-            bgColor = Color.parseColor("#1E293B"),
-            strokeColor = Color.parseColor("#475569"),
-            textColor = Color.parseColor("#F8FAFC"),
-            horizontalPaddingDp = 7,
-            bold = true,
-        )
-
-        powerMinusView = createStyledChip(
-            text = getString(R.string.overlay_power_minus),
-            bgColor = Color.parseColor("#1E293B"),
-            strokeColor = Color.parseColor("#475569"),
-            textColor = Color.parseColor("#F8FAFC"),
-            horizontalPaddingDp = 8,
-            bold = true,
-        )
-
-        powerValueView = createStyledChip(
-            text = "$powerPercent%",
-            bgColor = Color.parseColor("#141D2B"),
-            strokeColor = Color.parseColor("#334155"),
-            textColor = Color.parseColor("#FBBF24"),
-            horizontalPaddingDp = 7,
-            bold = true,
-        )
-
-        powerPlusView = createStyledChip(
-            text = getString(R.string.overlay_power_plus),
-            bgColor = Color.parseColor("#1E293B"),
-            strokeColor = Color.parseColor("#475569"),
-            textColor = Color.parseColor("#F8FAFC"),
-            horizontalPaddingDp = 8,
-            bold = true,
-        )
-
-        speedView = createStyledChip(
-            text = cooldownLabels[cooldownIndex],
-            bgColor = Color.parseColor("#1A2333"),
-            strokeColor = Color.parseColor("#64748B"),
-            textColor = Color.parseColor("#E2E8F0"),
-            horizontalPaddingDp = 8,
-            bold = true,
-        )
-
-        shotCounterView = createStyledChip(
-            text = "🏹 $shotCount",
-            bgColor = Color.parseColor("#161F2E"),
-            strokeColor = Color.parseColor("#334155"),
-            textColor = Color.parseColor("#CBD5E1"),
-            horizontalPaddingDp = 7,
-            bold = false,
-        )
-
-        collapseView = createStyledChip(
-            text = getString(R.string.overlay_collapse),
-            bgColor = Color.parseColor("#1E293B"),
-            strokeColor = Color.parseColor("#475569"),
-            textColor = Color.parseColor("#CBD5E1"),
-            horizontalPaddingDp = 8,
-            bold = true,
-        )
+        playPauseView = createStyledChip(getString(R.string.overlay_play), Color.parseColor("#113227"), Color.parseColor("#10B981"), Color.parseColor("#6EE7B7"), 9, true)
+        modeView = createStyledChip(modeLabel(targetMode), Color.parseColor("#1A2333"), Color.parseColor("#38BDF8"), Color.parseColor("#E0F2FE"), 8, true)
+        enemyCountView = createStyledChip("👾 0", Color.parseColor("#161F2E"), Color.parseColor("#334155"), Color.parseColor("#94A3B8"), 7, true)
+        learnedFactorView = createStyledChip(formatLearnedFactor(), Color.parseColor("#132238"), Color.parseColor("#0EA5E9"), Color.parseColor("#7DD3FC"), 7, true)
+        telemetryToggleView = createStyledChip("📊", Color.parseColor("#1A2333"), Color.parseColor("#475569"), Color.parseColor("#E2E8F0"), 7, true)
+        resetCalibrationView = createStyledChip("🔄", Color.parseColor("#1E293B"), Color.parseColor("#475569"), Color.parseColor("#F8FAFC"), 7, true)
+        powerMinusView = createStyledChip(getString(R.string.overlay_power_minus), Color.parseColor("#1E293B"), Color.parseColor("#475569"), Color.parseColor("#F8FAFC"), 8, true)
+        powerValueView = createStyledChip("$powerPercent%", Color.parseColor("#141D2B"), Color.parseColor("#334155"), Color.parseColor("#FBBF24"), 7, true)
+        powerPlusView = createStyledChip(getString(R.string.overlay_power_plus), Color.parseColor("#1E293B"), Color.parseColor("#475569"), Color.parseColor("#F8FAFC"), 8, true)
+        speedView = createStyledChip(cooldownLabels[cooldownIndex], Color.parseColor("#1A2333"), Color.parseColor("#64748B"), Color.parseColor("#E2E8F0"), 8, true)
+        shotCounterView = createStyledChip("🏹 $shotCount", Color.parseColor("#161F2E"), Color.parseColor("#334155"), Color.parseColor("#CBD5E1"), 7, false)
+        collapseView = createStyledChip(getString(R.string.overlay_collapse), Color.parseColor("#1E293B"), Color.parseColor("#475569"), Color.parseColor("#CBD5E1"), 8, true)
 
         val gap = dp(4)
         fun addChild(view: View, addGapAfter: Boolean = true, collapsible: Boolean = true) {
@@ -383,9 +389,7 @@ class CatapultAccessibilityService : AccessibilityService() {
                 if (addGapAfter) marginEnd = gap
             }
             container.addView(view, lp)
-            if (collapsible) {
-                expandedViews.add(view)
-            }
+            if (collapsible) expandedViews.add(view)
         }
 
         addChild(dragHandleView, addGapAfter = true, collapsible = false)
@@ -394,6 +398,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         addChild(modeView)
         addChild(enemyCountView)
         addChild(learnedFactorView)
+        addChild(telemetryToggleView)
         addChild(resetCalibrationView)
         addChild(powerMinusView)
         addChild(powerValueView)
@@ -406,6 +411,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         attachDraggableClick(expandPillView) { setCollapsed(false) }
         attachDraggableClick(playPauseView) { togglePlayPause() }
         attachDraggableClick(modeView) { cycleTargetMode() }
+        attachDraggableClick(telemetryToggleView) { toggleTelemetryPanel() }
         attachDraggableClick(resetCalibrationView) { resetLearnedCalibration() }
         attachDraggableClick(powerMinusView) { adjustPower(-BallisticSolver.POWER_STEP_PERCENT) }
         attachDraggableClick(powerPlusView) { adjustPower(BallisticSolver.POWER_STEP_PERCENT) }
@@ -426,7 +432,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         ).apply {
             gravity = Gravity.TOP or Gravity.LEFT
             x = dp(12)
-            y = dp(18)
+            y = dp(14)
         }
 
         rootOverlay = container
@@ -442,13 +448,13 @@ class CatapultAccessibilityService : AccessibilityService() {
         if (::learnedFactorView.isInitialized) {
             learnedFactorView.text = formatLearnedFactor()
         }
+        refreshTelemetryHud()
     }
 
     private fun resetLearnedCalibration() {
         SpatialMemorySolver.resetGrid(this)
         BallisticSolver.resetCalibration(this)
-        VisionEngine.resetMotionHistory()
-        resetClosedLoopMemory()
+        botController.resetSession()
         impactMarkerView?.visibility = View.GONE
         updateLearnedFactorDisplay()
     }
@@ -469,12 +475,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         gravity = Gravity.CENTER
         setPadding(dp(horizontalPaddingDp), dp(6), dp(horizontalPaddingDp), dp(6))
         if (bgColor != Color.TRANSPARENT || strokeColor != Color.TRANSPARENT) {
-            background = createPillDrawable(
-                fillColor = bgColor,
-                strokeColor = strokeColor,
-                cornerRadiusDp = 9f,
-                strokeWidthDp = 1f,
-            )
+            background = createPillDrawable(bgColor, strokeColor, 9f, 1f)
         }
         isClickable = true
         isFocusable = false
@@ -587,10 +588,11 @@ class CatapultAccessibilityService : AccessibilityService() {
     private fun startAutomation() {
         isRunning = true
         activeSequenceToken++
-        VisionEngine.resetMotionHistory()
-        resetClosedLoopMemory()
+        botController.resetSession()
+        botController.startObserving()
         val token = activeSequenceToken
         updatePlayPauseVisuals()
+        refreshTelemetryHud()
         mainHandler.removeCallbacksAndMessages(null)
         runAutomationCycle(token)
     }
@@ -598,19 +600,12 @@ class CatapultAccessibilityService : AccessibilityService() {
     private fun stopAutomation() {
         isRunning = false
         activeSequenceToken++
-        resetClosedLoopMemory()
+        botController.resetSession()
         mainHandler.removeCallbacksAndMessages(null)
         updatePlayPauseVisuals()
         updateEnemyIndicator(0)
         hideMarkers()
-    }
-
-    private fun resetClosedLoopMemory() {
-        lastTargetNormX = null
-        lastTargetNormY = null
-        consecutiveMisses = 0
-        adaptiveOffset = 1.0f
-        emptyScanCount = 0
+        refreshTelemetryHud()
     }
 
     private fun updatePlayPauseVisuals() {
@@ -657,7 +652,9 @@ class CatapultAccessibilityService : AccessibilityService() {
     private fun cycleTargetMode() {
         targetMode = targetMode.next()
         modeView.text = modeLabel(targetMode)
-        resetClosedLoopMemory()
+        botController.resetSession()
+        if (isRunning) botController.startObserving()
+        refreshTelemetryHud()
     }
 
     private fun modeLabel(mode: TargetMode): String = when (mode) {
@@ -682,6 +679,10 @@ class CatapultAccessibilityService : AccessibilityService() {
 
     private fun runAutomationCycle(token: Int) {
         if (!isRunning || token != activeSequenceToken) return
+        if (botController.isGestureLocked()) {
+            scheduleNextCycle(token, GESTURE_CONTENTION_RETRY_MS)
+            return
+        }
 
         updateScreenBounds()
         if (targetMode == TargetMode.SMART) {
@@ -689,10 +690,16 @@ class CatapultAccessibilityService : AccessibilityService() {
             if (fastFrame != null) {
                 if (!visionExecutor.isShutdown) {
                     visionExecutor.execute {
-                        val detection = VisionEngine.detectEnemies(fastFrame)
+                        val stepResult = botController.planNextActionFromFrame(
+                            frame = fastFrame,
+                            screenWidth = landscapeWidth.toFloat(),
+                            screenHeight = landscapeHeight.toFloat(),
+                            powerPercent = powerPercent,
+                            captureModeLabel = "30FPS",
+                        )
                         mainHandler.post {
                             if (isRunning && token == activeSequenceToken) {
-                                handleDetectionResult(token, detection)
+                                handleObserveResult(token, stepResult)
                             }
                         }
                     }
@@ -716,14 +723,23 @@ class CatapultAccessibilityService : AccessibilityService() {
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     val frame = screenshotToCapturedFrame(screenshot)
-                    val detection = if (frame != null) {
-                        VisionEngine.detectEnemies(frame)
+                    val stepResult = if (frame != null) {
+                        botController.planNextActionFromFrame(
+                            frame = frame,
+                            screenWidth = landscapeWidth.toFloat(),
+                            screenHeight = landscapeHeight.toFloat(),
+                            powerPercent = powerPercent,
+                            captureModeLabel = "FALLBACK",
+                        )
                     } else {
-                        VisionDetectionResult(emptyList(), 0, 1.0f)
+                        ObserveStepResult.NoEnemyDetected(
+                            VisionDetectionResult(emptyList(), 0, 1.0f),
+                            AutonomousBotController.FALLBACK_IDLE_RESCAN_MS,
+                        )
                     }
                     mainHandler.post {
                         if (isRunning && token == activeSequenceToken) {
-                            handleDetectionResult(token, detection)
+                            handleObserveResult(token, stepResult)
                         }
                     }
                 }
@@ -731,7 +747,7 @@ class CatapultAccessibilityService : AccessibilityService() {
                 override fun onFailure(errorCode: Int) {
                     mainHandler.post {
                         if (isRunning && token == activeSequenceToken) {
-                            scheduleNextCycle(token, IDLE_RESCAN_DELAY_MS)
+                            scheduleNextCycle(token, AutonomousBotController.FALLBACK_IDLE_RESCAN_MS)
                         }
                     }
                 }
@@ -757,91 +773,33 @@ class CatapultAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun handleDetectionResult(token: Int, detection: VisionDetectionResult) {
+    private fun handleObserveResult(token: Int, result: ObserveStepResult) {
         if (!isRunning || token != activeSequenceToken) return
+        refreshTelemetryHud()
 
-        updateEnemyIndicator(detection.enemyCount)
-        val w = landscapeWidth.toFloat()
-        val h = landscapeHeight.toFloat()
-
-        if (detection.enemyCount == 0 || detection.targets.isEmpty()) {
-            targetMarkerView?.visibility = View.GONE
-            lastTargetNormX = null
-            lastTargetNormY = null
-            consecutiveMisses = 0
-            adaptiveOffset = 1.0f
-            emptyScanCount++
-
-            if (emptyScanCount % EXPLORATORY_SWEEP_INTERVAL == 0) {
-                val sweep = BallisticSolver.solveShot(
-                    screenWidth = w,
-                    screenHeight = h,
-                    mode = TargetMode.GROUND,
-                    powerPercent = powerPercent,
-                    adaptiveOffset = 1.0f,
-                )
-                dispatchSwipeAndTrack(
-                    token = token,
-                    swipe = sweep,
-                    width = w,
-                    height = h,
-                    detection = detection,
-                    targetNormX = null,
-                    targetNormY = null,
-                )
-            } else {
-                val delay = if (ScreenCaptureManager.isCapturing.value) FAST_IDLE_RESCAN_MS else IDLE_RESCAN_DELAY_MS
-                scheduleNextCycle(token, delay)
+        when (result) {
+            is ObserveStepResult.DuplicateOrStaleFrame -> {
+                scheduleNextCycle(token, DUPLICATE_FRAME_WAIT_MS)
             }
-            return
-        }
-
-        emptyScanCount = 0
-        val primary = detection.targets.first()
-        showTargetMarker(primary.normX, primary.normY)
-
-        val prevX = lastTargetNormX
-        val prevY = lastTargetNormY
-        val sameTargetStillPresent = prevX != null &&
-            prevY != null &&
-            abs(primary.normX - prevX) < SAME_TARGET_TOLERANCE_X &&
-            abs(primary.normY - prevY) < SAME_TARGET_TOLERANCE_Y
-
-        if (sameTargetStillPresent) {
-            consecutiveMisses++
-            if (consecutiveMisses >= 2) {
-                val idx = (consecutiveMisses - 2) % bracketOffsets.size
-                adaptiveOffset = 1.0f + bracketOffsets[idx]
+            is ObserveStepResult.NoEnemyDetected -> {
+                updateEnemyIndicator(0)
+                targetMarkerView?.visibility = View.GONE
+                scheduleNextCycle(token, result.nextScanDelayMs)
             }
-        } else {
-            consecutiveMisses = 0
-            adaptiveOffset = 1.0f
+            is ObserveStepResult.ReadyToFire -> {
+                val planned = result.plannedShot
+                updateEnemyIndicator(planned.detection.enemyCount)
+                showTargetMarker(planned.decision.predictedNormX, planned.decision.predictedNormY)
+                dispatchPlannedShot(token, planned)
+            }
         }
-
-        lastTargetNormX = primary.normX
-        lastTargetNormY = primary.normY
-
-        val swipe = SpatialMemorySolver.solveFromTarget(
-            screenWidth = w,
-            screenHeight = h,
-            targetNormX = primary.normX,
-            targetNormY = primary.normY,
-            powerPercent = powerPercent,
-            adaptiveOffset = adaptiveOffset,
-        )
-
-        dispatchSwipeAndTrack(
-            token = token,
-            swipe = swipe,
-            width = w,
-            height = h,
-            detection = detection,
-            targetNormX = primary.normX,
-            targetNormY = primary.normY,
-        )
     }
 
     private fun executeBlindShot(token: Int) {
+        if (!botController.tryBeginGesture()) {
+            scheduleNextCycle(token, GESTURE_CONTENTION_RETRY_MS)
+            return
+        }
         val w = landscapeWidth.toFloat()
         val h = landscapeHeight.toFloat()
         val fallbackMode = if (targetMode == TargetMode.SMART) TargetMode.ALL else targetMode
@@ -853,27 +811,43 @@ class CatapultAccessibilityService : AccessibilityService() {
             adaptiveOffset = 1.0f,
         )
         showTargetMarker(swipe.target.x / w, swipe.target.y / h)
-        dispatchSwipeAndTrack(
+        dispatchRawSwipe(
             token = token,
             swipe = swipe,
             width = w,
             height = h,
-            detection = null,
-            targetNormX = null,
-            targetNormY = null,
+            postTaps = emptyList(),
+            plannedShot = null,
         )
     }
 
-    private fun dispatchSwipeAndTrack(
+    private fun dispatchPlannedShot(token: Int, planned: PlannedShot) {
+        if (!botController.tryBeginGesture()) {
+            scheduleNextCycle(token, GESTURE_CONTENTION_RETRY_MS)
+            return
+        }
+        dispatchRawSwipe(
+            token = token,
+            swipe = planned.swipe,
+            width = landscapeWidth.toFloat(),
+            height = landscapeHeight.toFloat(),
+            postTaps = planned.postShotTaps,
+            plannedShot = planned,
+        )
+    }
+
+    private fun dispatchRawSwipe(
         token: Int,
         swipe: SwipeVector,
         width: Float,
         height: Float,
-        detection: VisionDetectionResult?,
-        targetNormX: Float?,
-        targetNormY: Float?,
+        postTaps: List<Pair<Float, Float>>,
+        plannedShot: PlannedShot?,
     ) {
-        if (!isRunning || token != activeSequenceToken) return
+        if (!isRunning || token != activeSequenceToken) {
+            botController.endGesture()
+            return
+        }
 
         val path = Path().apply {
             moveTo(swipe.startX.coerceIn(1f, width - 1f), swipe.startY.coerceIn(1f, height - 1f))
@@ -887,19 +861,19 @@ class CatapultAccessibilityService : AccessibilityService() {
             gesture,
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (!isRunning || token != activeSequenceToken) return
+                    if (!isRunning || token != activeSequenceToken) {
+                        botController.endGesture()
+                        return
+                    }
                     shotCount++
                     shotCounterView.text = "🏹 $shotCount"
 
-                    val tapQueue = buildPostShotTapQueue(
-                        width = width,
-                        height = height,
-                        detection = detection,
-                        primaryTargetNormX = targetNormX,
-                    )
+                    val tapQueue = ArrayDeque(postTaps)
                     dispatchTapQueue(tapQueue, width, height, token) {
-                        if (targetNormX != null && targetNormY != null) {
-                            startImpactTrackingSequence(token, targetNormX, targetNormY)
+                        botController.endGesture()
+                        if (plannedShot != null) {
+                            botController.onShotGestureDispatched(plannedShot)
+                            startProjectileTrackingLoop(token)
                         } else {
                             scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
                         }
@@ -907,6 +881,7 @@ class CatapultAccessibilityService : AccessibilityService() {
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
+                    botController.endGesture()
                     if (!isRunning || token != activeSequenceToken) return
                     scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
                 }
@@ -915,41 +890,28 @@ class CatapultAccessibilityService : AccessibilityService() {
         )
 
         if (!dispatched) {
+            botController.endGesture()
             scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
         }
     }
 
-    private fun startImpactTrackingSequence(
-        token: Int,
-        targetNormX: Float,
-        targetNormY: Float,
-    ) {
+    private fun startProjectileTrackingLoop(token: Int) {
         if (!isRunning || token != activeSequenceToken) return
-
-        shotBestImpactX = null
-        shotBestImpactY = null
-        shotSawExplosion = false
-        shotEnemyDisappeared = false
+        lastFlightFrameSeqSeen = ScreenCaptureManager.currentFrameSequence()
 
         if (ScreenCaptureManager.isCapturing.value) {
-            // High-FPS consecutive frame tracking (~60ms intervals) via MediaProjection
             scheduleHighFpsImpactPoll(
                 token = token,
-                targetNormX = targetNormX,
-                targetNormY = targetNormY,
                 elapsedMs = HIGH_FPS_TRACK_START_MS,
                 initialDelayMs = HIGH_FPS_TRACK_START_MS,
             )
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // Fallback 3-frame takeScreenshot tracking on API 30+
             FALLBACK_CHECK_OFFSETS_MS.forEachIndexed { index, delayMs ->
                 mainHandler.postDelayed(
                     {
                         if (!isRunning || token != activeSequenceToken) return@postDelayed
                         performFallbackImpactCheck(
                             token = token,
-                            targetNormX = targetNormX,
-                            targetNormY = targetNormY,
                             isFinalCheck = index == FALLBACK_CHECK_OFFSETS_MS.lastIndex,
                         )
                     },
@@ -963,28 +925,33 @@ class CatapultAccessibilityService : AccessibilityService() {
 
     private fun scheduleHighFpsImpactPoll(
         token: Int,
-        targetNormX: Float,
-        targetNormY: Float,
         elapsedMs: Long,
         initialDelayMs: Long,
     ) {
         mainHandler.postDelayed(
             {
                 if (!isRunning || token != activeSequenceToken) return@postDelayed
-                val frame = ScreenCaptureManager.getLatestFrame(maxAgeMs = 250L)
-                if (frame != null && !visionExecutor.isShutdown) {
+                // Strictly prevent reprocessing the exact same frame
+                val newFrame = ScreenCaptureManager.getLatestFrameIfNew(
+                    lastSeenSequence = lastFlightFrameSeqSeen,
+                    maxAgeMs = 250L,
+                )
+                if (newFrame != null && !visionExecutor.isShutdown) {
+                    lastFlightFrameSeqSeen = newFrame.frameSequence
                     visionExecutor.execute {
-                        val obs = VisionEngine.trackImpactFrame(frame, targetNormX, targetNormY)
+                        botController.processProjectileFrame(newFrame)
+                        val done = botController.isProjectileVerificationComplete()
+                        val markerPos = botController.latestProjectilePosition()
                         mainHandler.post {
                             if (!isRunning || token != activeSequenceToken) return@post
-                            applyImpactObservation(obs)
-                            if (shotSawExplosion || elapsedMs >= HIGH_FPS_TRACK_END_MS) {
-                                finalizeImpactLearning(token, targetNormX, targetNormY, elapsedMs)
+                            if (markerPos != null) {
+                                showImpactMarker(markerPos.first, markerPos.second)
+                            }
+                            if (done || elapsedMs >= HIGH_FPS_TRACK_END_MS) {
+                                finalizeShotLearning(token, elapsedMs)
                             } else {
                                 scheduleHighFpsImpactPoll(
                                     token = token,
-                                    targetNormX = targetNormX,
-                                    targetNormY = targetNormY,
                                     elapsedMs = elapsedMs + HIGH_FPS_POLL_INTERVAL_MS,
                                     initialDelayMs = HIGH_FPS_POLL_INTERVAL_MS,
                                 )
@@ -992,12 +959,10 @@ class CatapultAccessibilityService : AccessibilityService() {
                         }
                     }
                 } else if (elapsedMs >= HIGH_FPS_TRACK_END_MS) {
-                    finalizeImpactLearning(token, targetNormX, targetNormY, elapsedMs)
+                    finalizeShotLearning(token, elapsedMs)
                 } else {
                     scheduleHighFpsImpactPoll(
                         token = token,
-                        targetNormX = targetNormX,
-                        targetNormY = targetNormY,
                         elapsedMs = elapsedMs + HIGH_FPS_POLL_INTERVAL_MS,
                         initialDelayMs = HIGH_FPS_POLL_INTERVAL_MS,
                     )
@@ -1010,12 +975,10 @@ class CatapultAccessibilityService : AccessibilityService() {
     @RequiresApi(Build.VERSION_CODES.R)
     private fun performFallbackImpactCheck(
         token: Int,
-        targetNormX: Float,
-        targetNormY: Float,
         isFinalCheck: Boolean,
     ) {
         if (visionExecutor.isShutdown) {
-            if (isFinalCheck) finalizeImpactLearning(token, targetNormX, targetNormY, FALLBACK_CHECK_OFFSETS_MS.last())
+            if (isFinalCheck) finalizeShotLearning(token, FALLBACK_CHECK_OFFSETS_MS.last())
             return
         }
 
@@ -1025,16 +988,17 @@ class CatapultAccessibilityService : AccessibilityService() {
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     val frame = screenshotToCapturedFrame(screenshot)
-                    val obs = if (frame != null) {
-                        VisionEngine.trackImpactFrame(frame, targetNormX, targetNormY)
-                    } else {
-                        VisionImpactResult(null, null, false, false, false)
+                    if (frame != null) {
+                        botController.processProjectileFrame(frame)
                     }
+                    val markerPos = botController.latestProjectilePosition()
                     mainHandler.post {
                         if (!isRunning || token != activeSequenceToken) return@post
-                        applyImpactObservation(obs)
+                        if (markerPos != null) {
+                            showImpactMarker(markerPos.first, markerPos.second)
+                        }
                         if (isFinalCheck) {
-                            finalizeImpactLearning(token, targetNormX, targetNormY, FALLBACK_CHECK_OFFSETS_MS.last())
+                            finalizeShotLearning(token, FALLBACK_CHECK_OFFSETS_MS.last())
                         }
                     }
                 }
@@ -1042,7 +1006,7 @@ class CatapultAccessibilityService : AccessibilityService() {
                 override fun onFailure(errorCode: Int) {
                     mainHandler.post {
                         if (isFinalCheck && isRunning && token == activeSequenceToken) {
-                            finalizeImpactLearning(token, targetNormX, targetNormY, FALLBACK_CHECK_OFFSETS_MS.last())
+                            finalizeShotLearning(token, FALLBACK_CHECK_OFFSETS_MS.last())
                         }
                     }
                 }
@@ -1050,96 +1014,17 @@ class CatapultAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun applyImpactObservation(obs: VisionImpactResult) {
-        if (obs.impactX != null && obs.impactY != null) {
-            if (obs.isExplosion || !shotSawExplosion) {
-                shotBestImpactX = obs.impactX
-                shotBestImpactY = obs.impactY
-            }
-            if (obs.isExplosion) {
-                shotSawExplosion = true
-            }
-            showImpactMarker(obs.impactX, obs.impactY)
-        }
-        if (obs.enemyDisappeared) {
-            shotEnemyDisappeared = true
-        }
-    }
-
-    private fun finalizeImpactLearning(
-        token: Int,
-        targetNormX: Float,
-        targetNormY: Float,
-        trackedElapsedMs: Long,
-    ) {
+    private fun finalizeShotLearning(token: Int, trackedElapsedMs: Long) {
         if (!isRunning || token != activeSequenceToken) return
 
-        val trackedX = shotBestImpactX
-        val trackedY = shotBestImpactY
-
-        if (trackedX != null && trackedY != null) {
-            showImpactMarker(trackedX, trackedY)
-            SpatialMemorySolver.learnFromImpact(
-                targetX = targetNormX,
-                targetY = targetNormY,
-                impactX = trackedX,
-                impactY = trackedY,
-                enemyDisappeared = shotEnemyDisappeared,
-                context = this,
-            )
-            updateLearnedFactorDisplay()
-        } else if (shotEnemyDisappeared) {
-            SpatialMemorySolver.learnFromImpact(
-                targetX = targetNormX,
-                targetY = targetNormY,
-                impactX = targetNormX,
-                impactY = targetNormY,
-                enemyDisappeared = true,
-                context = this,
-            )
-            updateLearnedFactorDisplay()
+        val record = botController.finalizeShotAndLearn()
+        if (record?.impactX != null && record.impactY != null) {
+            showImpactMarker(record.impactX, record.impactY)
         }
+        updateLearnedFactorDisplay()
 
-        val remainingCooldown = max(140L, cooldownOptionsMs[cooldownIndex] - trackedElapsedMs)
+        val remainingCooldown = max(90L, cooldownOptionsMs[cooldownIndex] - trackedElapsedMs)
         scheduleNextCycle(token, remainingCooldown)
-    }
-
-    private fun buildPostShotTapQueue(
-        width: Float,
-        height: Float,
-        detection: VisionDetectionResult?,
-        primaryTargetNormX: Float?,
-    ): ArrayDeque<Pair<Float, Float>> {
-        val queue = ArrayDeque<Pair<Float, Float>>()
-        val now = SystemClock.elapsedRealtime()
-
-        val lowHealth = detection != null &&
-            detection.enemyCount > 0 &&
-            detection.towerHealthRatio < REPAIR_HEALTH_THRESHOLD
-        if (lowHealth || shotCount % 8 == 0) {
-            queue.addLast(BallisticSolver.repairPoint(width, height))
-        }
-
-        if (detection != null) {
-            val dangerouslyClose = primaryTargetNormX != null && primaryTargetNormX < DANGER_CLOSE_X_RATIO
-            if ((detection.enemyCount >= 2 || dangerouslyClose) &&
-                (now - lastBlueSkillTimeMs >= BLUE_SKILL_COOLDOWN_MS)
-            ) {
-                lastBlueSkillTimeMs = now
-                queue.addLast(BallisticSolver.blueSkillPoint(width, height))
-            }
-
-            if (detection.enemyCount >= 3 &&
-                (now - lastRedSkillTimeMs >= RED_SKILL_COOLDOWN_MS)
-            ) {
-                lastRedSkillTimeMs = now
-                queue.addLast(BallisticSolver.redSkillPoint(width, height))
-            }
-        } else if (shotCount % 14 == 0) {
-            queue.addLast(BallisticSolver.blueSkillPoint(width, height))
-        }
-
-        return queue
     }
 
     private fun dispatchTapQueue(
@@ -1149,7 +1034,10 @@ class CatapultAccessibilityService : AccessibilityService() {
         token: Int,
         onAllFinished: () -> Unit,
     ) {
-        if (!isRunning || token != activeSequenceToken) return
+        if (!isRunning || token != activeSequenceToken) {
+            botController.endGesture()
+            return
+        }
         if (queue.isEmpty()) {
             onAllFinished()
             return
@@ -1160,7 +1048,7 @@ class CatapultAccessibilityService : AccessibilityService() {
             moveTo(x.coerceIn(1f, width - 1f), y.coerceIn(1f, height - 1f))
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 55L))
             .build()
 
         val dispatched = dispatchGesture(
@@ -1200,18 +1088,11 @@ class CatapultAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val MARKER_SIZE_DP = 36
-        private const val HIGH_FPS_TRACK_START_MS = 180L
-        private const val HIGH_FPS_TRACK_END_MS = 840L
-        private const val HIGH_FPS_POLL_INTERVAL_MS = 60L
-        private val FALLBACK_CHECK_OFFSETS_MS = longArrayOf(380L, 620L, 860L)
-        private const val FAST_IDLE_RESCAN_MS = 220L
-        private const val IDLE_RESCAN_DELAY_MS = 650L
-        private const val EXPLORATORY_SWEEP_INTERVAL = 6
-        private const val SAME_TARGET_TOLERANCE_X = 0.055f
-        private const val SAME_TARGET_TOLERANCE_Y = 0.065f
-        private const val REPAIR_HEALTH_THRESHOLD = 0.65f
-        private const val DANGER_CLOSE_X_RATIO = 0.54f
-        private const val BLUE_SKILL_COOLDOWN_MS = 10_000L
-        private const val RED_SKILL_COOLDOWN_MS = 12_000L
+        private const val HIGH_FPS_TRACK_START_MS = 140L
+        private const val HIGH_FPS_TRACK_END_MS = 1050L
+        private const val HIGH_FPS_POLL_INTERVAL_MS = 40L
+        private val FALLBACK_CHECK_OFFSETS_MS = longArrayOf(350L, 620L, 920L)
+        private const val DUPLICATE_FRAME_WAIT_MS = 35L
+        private const val GESTURE_CONTENTION_RETRY_MS = 80L
     }
 }

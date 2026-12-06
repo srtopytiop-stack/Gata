@@ -195,22 +195,29 @@ object BallisticSolver {
         adaptiveOffset: Float = 1.0f,
         random: Random = Random.Default,
     ): SwipeVector {
-        val clampedNormX = targetNormX.coerceIn(0.40f, 0.94f)
-        val clampedNormY = targetNormY.coerceIn(0.22f, 0.86f)
-        val target = TargetPoint(
-            x = clampedNormX * screenWidth,
-            y = clampedNormY * screenHeight,
-            isAirTarget = clampedNormY < 0.65f,
-        )
-        val jitterFactor = 1f + (random.nextFloat() * 2f - 1f) * JITTER_AMPLITUDE
-        val userPowerScale = powerPercent.coerceIn(MIN_POWER_PERCENT, MAX_POWER_PERCENT) / 100f
-        return computeSwipeVector(
+        // Unified single source of truth via SpatialMemorySolver
+        val legacyMultiplier = learnedPowerFactor / DEFAULT_LEARNED_POWER
+        val combinedAdaptive = adaptiveOffset * legacyMultiplier
+        val baseSwipe = SpatialMemorySolver.solveFromTarget(
             screenWidth = screenWidth,
             screenHeight = screenHeight,
-            target = target,
-            powerScale = userPowerScale,
-            adaptiveOffset = adaptiveOffset,
-            jitterFactor = jitterFactor,
+            targetNormX = targetNormX,
+            targetNormY = targetNormY,
+            powerPercent = powerPercent,
+            adaptiveOffset = combinedAdaptive,
+            random = random,
+        )
+        if (abs(learnedAngleBias) < 0.01f) {
+            return baseSwipe
+        }
+        val (startX, startY) = anchorPoint(screenWidth, screenHeight)
+        val adjustedAngleRad = (baseSwipe.launchAngleRad + (learnedAngleBias * PI / 180.0).toFloat())
+            .coerceIn((25f * PI / 180.0).toFloat(), (68f * PI / 180.0).toFloat())
+        val rPx = baseSwipe.pullRadiusPx
+        return baseSwipe.copy(
+            endX = (startX - rPx * cos(adjustedAngleRad)).coerceIn(1f, screenWidth - 1f),
+            endY = (startY + rPx * sin(adjustedAngleRad)).coerceIn(1f, screenHeight - 1f),
+            launchAngleRad = adjustedAngleRad,
         )
     }
 

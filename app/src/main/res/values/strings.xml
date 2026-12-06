@@ -11,16 +11,16 @@
     <string name="service_status_hint_disabled">فعّل خدمة CatapultAutoBot من إعدادات إمكانية الوصول لتشغيل الروبوت.</string>
     <string name="open_accessibility_settings">فتح إعدادات إمكانية الوصول</string>
 
-    <string name="capture_status_title">محرك الرؤية فائق السرعة (15-20 FPS)</string>
+    <string name="capture_status_title">محرك الرؤية التكيفي (حتى 30 FPS)</string>
     <string name="capture_status_active">التقاط الشاشة السريع نشط</string>
     <string name="capture_status_inactive">وضع التقاط الشاشة السريع متوقف</string>
-    <string name="capture_status_hint_active">يتم تحليل الإطارات باستمرار عبر MediaProjection بدقة مضغوطة 2x.</string>
-    <string name="capture_status_hint_inactive">امنح إذن التقاط الشاشة لتتبع الصخور والانفجارات لحظياً بدون حدود تأخير.</string>
+    <string name="capture_status_hint_active">يتم تحليل الإطارات وتتبّع المقذوفات لحظياً عبر MediaProjection بدقة 2x.</string>
+    <string name="capture_status_hint_inactive">امنح إذن التقاط الشاشة لتفعيل التتبع الفوري للمقذوفات والتعلّم الآلي.</string>
     <string name="start_screen_capture">تفعيل الالتقاط السريع (MediaProjection)</string>
     <string name="stop_screen_capture">إيقاف الالتقاط السريع</string>
 
     <string name="capture_notification_channel_name">خدمة الرؤية السريعة</string>
-    <string name="capture_notification_text">جاري تحليل ساحة المعركة بسرعة 15-20 إطار/ثانية</string>
+    <string name="capture_notification_text">جاري تحليل ساحة المعركة وتتبع المقذوفات</string>
 
     <string name="features_section_title">القدرات الذكية</string>
     <string name="feature_ballistic_title">كشف الحركة والظلال</string>
