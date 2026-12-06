@@ -13,11 +13,11 @@
 
     <string name="features_section_title">قدرات الشريط العائم</string>
     <string name="feature_ballistic_title">حلّال المقذوفات الفيزيائي</string>
-    <string name="feature_ballistic_desc">يحسب متجه السحب من نقطة الارتكاز بدقة مع اهتزاز دقيق ±0.6% للأهداف الأرضية والطائرة.</string>
+    <string name="feature_ballistic_desc" formatted="false">يحسب متجه السحب من نقطة الارتكاز بدقة مع اهتزاز دقيق ±0.6% للأهداف الأرضية والطائرة.</string>
     <string name="feature_skills_title">تفعيل المهارات تلقائياً</string>
     <string name="feature_skills_desc">ينفذ نقرة الإصلاح كل 8 طلقات والمهارة الزرقاء كل 14 طلقة بتسلسل إيماءات متزامن.</string>
     <string name="feature_calibration_title">معايرة القوة والسرعة</string>
-    <string name="feature_calibration_desc">تحكم فوري في القوة (75%–130%) وسرعة الإطلاق (1.0s / 1.4s / 1.9s) مع إمكانية الطي والسحب.</string>
+    <string name="feature_calibration_desc" formatted="false">تحكم فوري في القوة (75%–130%) وسرعة الإطلاق (1.0s / 1.4s / 1.9s) مع إمكانية الطي والسحب.</string>
 
     <string name="overlay_play">▶ تشغيل</string>
     <string name="overlay_pause">⏸ إيقاف</string>
