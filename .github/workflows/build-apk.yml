@@ -36,8 +36,18 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Pre-fetch Robolectric SDK runtime via Gradle
+        run: gradle :app:prepareRobolectricSdks --no-daemon
+
       - name: Run unit tests
-        run: gradle testDebugUnitTest --no-daemon
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Upload unit test report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/testDebugUnitTest/
 
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon

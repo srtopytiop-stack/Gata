@@ -1,4 +1,34 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import org.gradle.api.file.Directory
+import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.process.CommandLineArgumentProvider
+
+class RobolectricOfflineArgsProvider(
+  @get:InputDirectory
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  val depsDir: Provider<Directory>,
+) : CommandLineArgumentProvider {
+  override fun asArguments(): Iterable<String> = listOf(
+    "-Drobolectric.offline=true",
+    "-Drobolectric.dependency.dir=${depsDir.get().asFile.absolutePath}",
+  )
+}
+
+val robolectricDepsDir = layout.buildDirectory.dir("robolectric-deps")
+
+val robolectricSdks by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  isTransitive = false
+}
+
+val prepareRobolectricSdks by tasks.registering(Sync::class) {
+  from(robolectricSdks)
+  into(robolectricDepsDir)
+}
 
 plugins {
   alias(libs.plugins.android.application)
@@ -63,7 +93,15 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all { testTask ->
+        testTask.dependsOn(prepareRobolectricSdks)
+        testTask.jvmArgumentProviders.add(RobolectricOfflineArgsProvider(robolectricDepsDir))
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
@@ -132,6 +170,7 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
+  robolectricSdks(libs.robolectric.android.all)
   androidTestImplementation(platform(libs.androidx.compose.bom))
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   androidTestImplementation(libs.androidx.espresso.core)
