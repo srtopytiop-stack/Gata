@@ -1,12 +1,10 @@
 package com.example
 
+import android.content.Context
 import kotlin.math.PI
-import kotlin.math.atan2
+import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.max
 import kotlin.math.sin
-import kotlin.math.sqrt
-import kotlin.math.tan
 import kotlin.random.Random
 
 enum class TargetMode(val arabicLabel: String) {
@@ -37,19 +35,12 @@ data class SwipeVector(
     val durationMs: Long,
     val target: TargetPoint,
     val launchAngleRad: Float,
-    val initialVelocity: Float,
-    val basePullNormX: Float,
-    val basePullNormY: Float,
+    val pullRadiusPx: Float,
 )
 
 object BallisticSolver {
     const val ANCHOR_X_RATIO = 0.38f
     const val ANCHOR_Y_RATIO = 0.48f
-
-    const val PULL_NORM_X_MIN = 0.13f
-    const val PULL_NORM_X_MAX = 0.34f
-    const val PULL_NORM_Y_MIN = 0.05f
-    const val PULL_NORM_Y_MAX = 0.28f
 
     const val GROUND_X_MIN_RATIO = 0.55f
     const val GROUND_X_MAX_RATIO = 0.84f
@@ -75,11 +66,77 @@ object BallisticSolver {
     const val POWER_STEP_PERCENT = 5
     const val DEFAULT_POWER_PERCENT = 100
 
-    private const val NORM_GRAVITY = 1.6f
-    private const val VX_MIN = 0.09f
-    private const val VX_MAX = 0.66f
-    private const val VY_MIN = 0.04f
-    private const val VY_MAX = 0.85f
+    const val DEFAULT_LEARNED_POWER = 0.75f
+    const val MIN_LEARNED_POWER = 0.35f
+    const val MAX_LEARNED_POWER = 1.60f
+
+    const val DEFAULT_ANGLE_BIAS = 0.0f
+    const val MIN_ANGLE_BIAS = -12f
+    const val MAX_ANGLE_BIAS = 12f
+
+    private const val PREFS_NAME = "catapult_ballistic_calibration"
+    private const val KEY_LEARNED_POWER = "learned_power_factor"
+    private const val KEY_LEARNED_ANGLE_BIAS = "learned_angle_bias"
+
+    @Volatile
+    var learnedPowerFactor: Float = DEFAULT_LEARNED_POWER
+        private set
+
+    @Volatile
+    var learnedAngleBias: Float = DEFAULT_ANGLE_BIAS
+        private set
+
+    fun loadCalibration(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        learnedPowerFactor = prefs.getFloat(KEY_LEARNED_POWER, DEFAULT_LEARNED_POWER)
+            .coerceIn(MIN_LEARNED_POWER, MAX_LEARNED_POWER)
+        learnedAngleBias = prefs.getFloat(KEY_LEARNED_ANGLE_BIAS, DEFAULT_ANGLE_BIAS)
+            .coerceIn(MIN_ANGLE_BIAS, MAX_ANGLE_BIAS)
+    }
+
+    fun saveCalibration(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_LEARNED_POWER, learnedPowerFactor)
+            .putFloat(KEY_LEARNED_ANGLE_BIAS, learnedAngleBias)
+            .apply()
+    }
+
+    fun resetCalibration(context: Context? = null) {
+        learnedPowerFactor = DEFAULT_LEARNED_POWER
+        learnedAngleBias = DEFAULT_ANGLE_BIAS
+        if (context != null) {
+            saveCalibration(context)
+        }
+    }
+
+    fun learnFromImpact(
+        targetX: Float,
+        targetY: Float,
+        impactX: Float,
+        impactY: Float,
+        enemyDisappeared: Boolean,
+        context: Context? = null,
+    ) {
+        if (!enemyDisappeared) {
+            val errX = targetX - impactX
+            val powerAdjustment = (errX * 0.65f).coerceIn(-0.18f, 0.18f)
+            learnedPowerFactor = (learnedPowerFactor + powerAdjustment)
+                .coerceIn(MIN_LEARNED_POWER, MAX_LEARNED_POWER)
+
+            if (abs(errX) < 0.14f) {
+                if (impactY < targetY - 0.045f) {
+                    learnedAngleBias = (learnedAngleBias - 3f).coerceIn(MIN_ANGLE_BIAS, MAX_ANGLE_BIAS)
+                } else if (impactY > targetY + 0.045f) {
+                    learnedAngleBias = (learnedAngleBias + 3f).coerceIn(MIN_ANGLE_BIAS, MAX_ANGLE_BIAS)
+                }
+            }
+        }
+
+        if (context != null) {
+            saveCalibration(context)
+        }
+    }
 
     fun anchorPoint(screenWidth: Float, screenHeight: Float): Pair<Float, Float> {
         require(screenWidth > 0f && screenHeight > 0f) {
@@ -146,12 +203,12 @@ object BallisticSolver {
             isAirTarget = clampedNormY < 0.65f,
         )
         val jitterFactor = 1f + (random.nextFloat() * 2f - 1f) * JITTER_AMPLITUDE
-        val powerScale = powerPercent.coerceIn(MIN_POWER_PERCENT, MAX_POWER_PERCENT) / 100f
+        val userPowerScale = powerPercent.coerceIn(MIN_POWER_PERCENT, MAX_POWER_PERCENT) / 100f
         return computeSwipeVector(
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             target = target,
-            powerScale = powerScale,
+            powerScale = userPowerScale,
             adaptiveOffset = adaptiveOffset,
             jitterFactor = jitterFactor,
         )
@@ -167,12 +224,12 @@ object BallisticSolver {
     ): SwipeVector {
         val target = sampleTarget(screenWidth, screenHeight, mode, random)
         val jitterFactor = 1f + (random.nextFloat() * 2f - 1f) * JITTER_AMPLITUDE
-        val powerScale = powerPercent.coerceIn(MIN_POWER_PERCENT, MAX_POWER_PERCENT) / 100f
+        val userPowerScale = powerPercent.coerceIn(MIN_POWER_PERCENT, MAX_POWER_PERCENT) / 100f
         return computeSwipeVector(
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             target = target,
-            powerScale = powerScale,
+            powerScale = userPowerScale,
             adaptiveOffset = adaptiveOffset,
             jitterFactor = jitterFactor,
         )
@@ -187,55 +244,28 @@ object BallisticSolver {
         jitterFactor: Float = 1.0f,
     ): SwipeVector {
         val (startX, startY) = anchorPoint(screenWidth, screenHeight)
-        val targetNormX = (target.x / screenWidth).coerceIn(0.40f, 0.94f)
-        val targetNormY = (target.y / screenHeight).coerceIn(0.22f, 0.86f)
+        val targetNormY = (target.y / screenHeight).coerceIn(0.15f, 0.86f)
 
-        val dxNorm = (targetNormX - ANCHOR_X_RATIO).coerceIn(0.02f, 0.56f)
-        val dyUpNorm = ANCHOR_Y_RATIO - targetNormY
+        // Isotropic polar coordinates scaled ONLY by screenHeight (H)
+        val distH = ((target.x - startX) / screenHeight).coerceAtLeast(0.05f)
+        val elevH = (GROUND_Y_RATIO - targetNormY).coerceIn(-0.15f, 0.75f)
 
-        val rangeFactor = ((targetNormX - 0.40f) / (0.92f - 0.40f)).coerceIn(0f, 1f)
-        val heightFactor = ((0.84f - targetNormY) / (0.84f - 0.26f)).coerceIn(0f, 1f)
+        val radiusPx = screenHeight *
+            (0.08f + distH * 0.10f) *
+            learnedPowerFactor *
+            powerScale *
+            adaptiveOffset *
+            jitterFactor
 
-        // Base trajectory angle: flatter/shorter for close/low targets, steeper for distant/high targets.
-        val baseAngleDeg = 24f + rangeFactor * 14f + heightFactor * 14f
-        val lineOfSightDeg = (atan2(dyUpNorm, dxNorm) * 180.0 / PI).toFloat()
-        val angleDeg = max(baseAngleDeg, lineOfSightDeg + 12f).coerceIn(24f, 68f)
-        val theta = (angleDeg * PI / 180.0).toFloat()
+        val thetaDeg = (38f + elevH * 30f + learnedAngleBias).coerceIn(25f, 68f)
+        val thetaRad = (thetaDeg * PI / 180.0).toFloat()
 
-        val cosTheta = cos(theta)
-        val sinTheta = sin(theta)
-        val tanTheta = tan(theta)
-
-        // Projectile motion kinematics:
-        // dyUp = dx * tan(theta) - (g * dx^2) / (2 * v0^2 * cos^2(theta))
-        val trajectoryDrop = (dxNorm * tanTheta - dyUpNorm).coerceAtLeast(0.06f)
-        val v0Squared = (NORM_GRAVITY * dxNorm * dxNorm) / (2f * cosTheta * cosTheta * trajectoryDrop)
-        val v0 = sqrt(v0Squared)
-
-        val vx = v0 * cosTheta
-        val vy = v0 * sinTheta
-
-        val basePullNormX = lerp(
-            PULL_NORM_X_MIN,
-            PULL_NORM_X_MAX,
-            ((vx - VX_MIN) / (VX_MAX - VX_MIN)).coerceIn(0f, 1f),
-        ).coerceIn(PULL_NORM_X_MIN, PULL_NORM_X_MAX)
-
-        val basePullNormY = lerp(
-            PULL_NORM_Y_MIN,
-            PULL_NORM_Y_MAX,
-            ((vy - VY_MIN) / (VY_MAX - VY_MIN)).coerceIn(0f, 1f),
-        ).coerceIn(PULL_NORM_Y_MIN, PULL_NORM_Y_MAX)
-
-        val combinedScale = powerScale * adaptiveOffset * jitterFactor
-        val pullX = basePullNormX * combinedScale * screenWidth
-        val pullY = basePullNormY * combinedScale * screenHeight
+        val pullX = radiusPx * cos(thetaRad)
+        val pullY = radiusPx * sin(thetaRad)
 
         val endX = (startX - pullX).coerceIn(1f, screenWidth - 1f)
         val endY = (startY + pullY).coerceIn(1f, screenHeight - 1f)
-
-        val totalPullNorm = (basePullNormX + basePullNormY) * combinedScale
-        val durationMs = (210L + (totalPullNorm * 260f).toLong()).coerceIn(210L, 380L)
+        val durationMs = (210L + ((radiusPx / screenHeight) * 280f).toLong()).coerceIn(210L, 380L)
 
         return SwipeVector(
             startX = startX,
@@ -244,10 +274,8 @@ object BallisticSolver {
             endY = endY,
             durationMs = durationMs,
             target = target,
-            launchAngleRad = theta,
-            initialVelocity = v0,
-            basePullNormX = basePullNormX,
-            basePullNormY = basePullNormY,
+            launchAngleRad = thetaRad,
+            pullRadiusPx = radiusPx,
         )
     }
 

@@ -24,6 +24,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -39,10 +40,17 @@ class CatapultAccessibilityService : AccessibilityService() {
     private var rootOverlay: LinearLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
+    private var targetMarkerView: TextView? = null
+    private var targetMarkerParams: WindowManager.LayoutParams? = null
+    private var impactMarkerView: TextView? = null
+    private var impactMarkerParams: WindowManager.LayoutParams? = null
+
     private lateinit var dragHandleView: TextView
     private lateinit var playPauseView: TextView
     private lateinit var modeView: TextView
     private lateinit var enemyCountView: TextView
+    private lateinit var learnedFactorView: TextView
+    private lateinit var resetCalibrationView: TextView
     private lateinit var powerMinusView: TextView
     private lateinit var powerValueView: TextView
     private lateinit var powerPlusView: TextView
@@ -71,6 +79,12 @@ class CatapultAccessibilityService : AccessibilityService() {
     private val bracketOffsets = floatArrayOf(0.05f, -0.05f, 0.09f, -0.09f)
     private var emptyScanCount = 0
 
+    // Per-shot 3-frame impact tracking state
+    private var shotBestImpactX: Float? = null
+    private var shotBestImpactY: Float? = null
+    private var shotSawExplosion = false
+    private var shotEnemyDisappeared = false
+
     // Skill cooldown tracking (elapsedRealtime)
     private var lastBlueSkillTimeMs = 0L
     private var lastRedSkillTimeMs = 0L
@@ -83,7 +97,9 @@ class CatapultAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        BallisticSolver.loadCalibration(this)
         updateScreenBounds()
+        createVisualMarkers()
         createFloatingControlBar()
     }
 
@@ -115,11 +131,15 @@ class CatapultAccessibilityService : AccessibilityService() {
     private fun teardownOverlay() {
         stopAutomation()
         mainHandler.removeCallbacksAndMessages(null)
-        rootOverlay?.let { view ->
-            runCatching { windowManager.removeView(view) }
-        }
+        rootOverlay?.let { view -> runCatching { windowManager.removeView(view) } }
+        targetMarkerView?.let { view -> runCatching { windowManager.removeView(view) } }
+        impactMarkerView?.let { view -> runCatching { windowManager.removeView(view) } }
         rootOverlay = null
         layoutParams = null
+        targetMarkerView = null
+        targetMarkerParams = null
+        impactMarkerView = null
+        impactMarkerParams = null
         expandedViews.clear()
     }
 
@@ -140,6 +160,79 @@ class CatapultAccessibilityService : AccessibilityService() {
         currentBoundsHeight = safeH
         landscapeWidth = max(safeW, safeH)
         landscapeHeight = min(safeW, safeH)
+    }
+
+    private fun createVisualMarkers() {
+        val markerSizePx = dp(MARKER_SIZE_DP)
+
+        fun buildMarker(symbol: String, textColor: Int, shadowColor: Int): Pair<TextView, WindowManager.LayoutParams> {
+            val tv = TextView(this).apply {
+                text = symbol
+                setTextColor(textColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setShadowLayer(4f, 0f, 0f, shadowColor)
+                visibility = View.GONE
+            }
+            val params = WindowManager.LayoutParams(
+                markerSizePx,
+                markerSizePx,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.LEFT
+                x = 0
+                y = 0
+            }
+            windowManager.addView(tv, params)
+            return tv to params
+        }
+
+        val (tView, tParams) = buildMarker(
+            symbol = "◎",
+            textColor = Color.parseColor("#FF3B30"),
+            shadowColor = Color.parseColor("#FACC15"),
+        )
+        targetMarkerView = tView
+        targetMarkerParams = tParams
+
+        val (iView, iParams) = buildMarker(
+            symbol = "✕",
+            textColor = Color.parseColor("#00E5FF"),
+            shadowColor = Color.parseColor("#0F172A"),
+        )
+        impactMarkerView = iView
+        impactMarkerParams = iParams
+    }
+
+    private fun showTargetMarker(normX: Float, normY: Float) {
+        val view = targetMarkerView ?: return
+        val params = targetMarkerParams ?: return
+        val half = dp(MARKER_SIZE_DP) / 2
+        params.x = ((normX * landscapeWidth).toInt() - half).coerceIn(0, max(0, currentBoundsWidth - half * 2))
+        params.y = ((normY * landscapeHeight).toInt() - half).coerceIn(0, max(0, currentBoundsHeight - half * 2))
+        view.visibility = View.VISIBLE
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    private fun showImpactMarker(normX: Float, normY: Float) {
+        val view = impactMarkerView ?: return
+        val params = impactMarkerParams ?: return
+        val half = dp(MARKER_SIZE_DP) / 2
+        params.x = ((normX * landscapeWidth).toInt() - half).coerceIn(0, max(0, currentBoundsWidth - half * 2))
+        params.y = ((normY * landscapeHeight).toInt() - half).coerceIn(0, max(0, currentBoundsHeight - half * 2))
+        view.visibility = View.VISIBLE
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    private fun hideMarkers() {
+        targetMarkerView?.visibility = View.GONE
+        impactMarkerView?.visibility = View.GONE
     }
 
     private fun createFloatingControlBar() {
@@ -202,6 +295,24 @@ class CatapultAccessibilityService : AccessibilityService() {
             bgColor = Color.parseColor("#161F2E"),
             strokeColor = Color.parseColor("#334155"),
             textColor = Color.parseColor("#94A3B8"),
+            horizontalPaddingDp = 7,
+            bold = true,
+        )
+
+        learnedFactorView = createStyledChip(
+            text = formatLearnedFactor(),
+            bgColor = Color.parseColor("#132238"),
+            strokeColor = Color.parseColor("#0EA5E9"),
+            textColor = Color.parseColor("#7DD3FC"),
+            horizontalPaddingDp = 7,
+            bold = true,
+        )
+
+        resetCalibrationView = createStyledChip(
+            text = "🔄",
+            bgColor = Color.parseColor("#1E293B"),
+            strokeColor = Color.parseColor("#475569"),
+            textColor = Color.parseColor("#F8FAFC"),
             horizontalPaddingDp = 7,
             bold = true,
         )
@@ -279,6 +390,8 @@ class CatapultAccessibilityService : AccessibilityService() {
         addChild(playPauseView)
         addChild(modeView)
         addChild(enemyCountView)
+        addChild(learnedFactorView)
+        addChild(resetCalibrationView)
         addChild(powerMinusView)
         addChild(powerValueView)
         addChild(powerPlusView)
@@ -290,11 +403,13 @@ class CatapultAccessibilityService : AccessibilityService() {
         attachDraggableClick(expandPillView) { setCollapsed(false) }
         attachDraggableClick(playPauseView) { togglePlayPause() }
         attachDraggableClick(modeView) { cycleTargetMode() }
+        attachDraggableClick(resetCalibrationView) { resetLearnedCalibration() }
         attachDraggableClick(powerMinusView) { adjustPower(-BallisticSolver.POWER_STEP_PERCENT) }
         attachDraggableClick(powerPlusView) { adjustPower(BallisticSolver.POWER_STEP_PERCENT) }
         attachDraggableClick(speedView) { cycleCooldownSpeed() }
         attachDraggableClick(collapseView) { setCollapsed(true) }
         attachDraggableClick(enemyCountView, null)
+        attachDraggableClick(learnedFactorView, null)
         attachDraggableClick(powerValueView, null)
         attachDraggableClick(shotCounterView, null)
 
@@ -315,6 +430,22 @@ class CatapultAccessibilityService : AccessibilityService() {
         layoutParams = params
         windowManager.addView(container, params)
         container.post { clampOverlayToScreen() }
+    }
+
+    private fun formatLearnedFactor(): String =
+        String.format(Locale.US, "K=%.2f", BallisticSolver.learnedPowerFactor)
+
+    private fun updateLearnedFactorDisplay() {
+        if (::learnedFactorView.isInitialized) {
+            learnedFactorView.text = formatLearnedFactor()
+        }
+    }
+
+    private fun resetLearnedCalibration() {
+        BallisticSolver.resetCalibration(this)
+        resetClosedLoopMemory()
+        impactMarkerView?.visibility = View.GONE
+        updateLearnedFactorDisplay()
     }
 
     private fun createStyledChip(
@@ -465,6 +596,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         mainHandler.removeCallbacksAndMessages(null)
         updatePlayPauseVisuals()
         updateEnemyIndicator(0)
+        hideMarkers()
     }
 
     private fun resetClosedLoopMemory() {
@@ -592,6 +724,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         val h = landscapeHeight.toFloat()
 
         if (detection.enemyCount == 0 || detection.targets.isEmpty()) {
+            targetMarkerView?.visibility = View.GONE
             lastTargetNormX = null
             lastTargetNormY = null
             consecutiveMisses = 0
@@ -606,13 +739,14 @@ class CatapultAccessibilityService : AccessibilityService() {
                     powerPercent = powerPercent,
                     adaptiveOffset = 1.0f,
                 )
-                dispatchSwipeAndSkills(
+                dispatchSwipeAndTrack(
                     token = token,
                     swipe = sweep,
                     width = w,
                     height = h,
                     detection = detection,
-                    primaryTargetNormX = null,
+                    targetNormX = null,
+                    targetNormY = null,
                 )
             } else {
                 scheduleNextCycle(token, IDLE_RESCAN_DELAY_MS)
@@ -622,8 +756,9 @@ class CatapultAccessibilityService : AccessibilityService() {
 
         emptyScanCount = 0
         val primary = detection.targets.first()
+        showTargetMarker(primary.normX, primary.normY)
 
-        // Closed-loop short-term memory & bracketing self-correction
+        // Short-term memory & bracketing self-correction if same enemy survives
         val prevX = lastTargetNormX
         val prevY = lastTargetNormY
         val sameTargetStillPresent = prevX != null &&
@@ -654,13 +789,14 @@ class CatapultAccessibilityService : AccessibilityService() {
             adaptiveOffset = adaptiveOffset,
         )
 
-        dispatchSwipeAndSkills(
+        dispatchSwipeAndTrack(
             token = token,
             swipe = swipe,
             width = w,
             height = h,
             detection = detection,
-            primaryTargetNormX = primary.normX,
+            targetNormX = primary.normX,
+            targetNormY = primary.normY,
         )
     }
 
@@ -675,23 +811,26 @@ class CatapultAccessibilityService : AccessibilityService() {
             powerPercent = powerPercent,
             adaptiveOffset = 1.0f,
         )
-        dispatchSwipeAndSkills(
+        showTargetMarker(swipe.target.x / w, swipe.target.y / h)
+        dispatchSwipeAndTrack(
             token = token,
             swipe = swipe,
             width = w,
             height = h,
             detection = null,
-            primaryTargetNormX = null,
+            targetNormX = null,
+            targetNormY = null,
         )
     }
 
-    private fun dispatchSwipeAndSkills(
+    private fun dispatchSwipeAndTrack(
         token: Int,
         swipe: SwipeVector,
         width: Float,
         height: Float,
         detection: DetectionResult?,
-        primaryTargetNormX: Float?,
+        targetNormX: Float?,
+        targetNormY: Float?,
     ) {
         if (!isRunning || token != activeSequenceToken) return
 
@@ -715,10 +854,17 @@ class CatapultAccessibilityService : AccessibilityService() {
                         width = width,
                         height = height,
                         detection = detection,
-                        primaryTargetNormX = primaryTargetNormX,
+                        primaryTargetNormX = targetNormX,
                     )
                     dispatchTapQueue(tapQueue, width, height, token) {
-                        scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
+                        if (targetNormX != null &&
+                            targetNormY != null &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ) {
+                            startImpactTrackingSequence(token, targetNormX, targetNormY)
+                        } else {
+                            scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
+                        }
                     }
                 }
 
@@ -733,6 +879,119 @@ class CatapultAccessibilityService : AccessibilityService() {
         if (!dispatched) {
             scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
         }
+    }
+
+    private fun startImpactTrackingSequence(
+        token: Int,
+        targetNormX: Float,
+        targetNormY: Float,
+    ) {
+        if (!isRunning || token != activeSequenceToken) return
+
+        shotBestImpactX = null
+        shotBestImpactY = null
+        shotSawExplosion = false
+        shotEnemyDisappeared = false
+
+        val checkTimesMs = IMPACT_CHECK_OFFSETS_MS
+        checkTimesMs.forEachIndexed { index, delayMs ->
+            mainHandler.postDelayed(
+                {
+                    if (!isRunning || token != activeSequenceToken) return@postDelayed
+                    val isFinalCheck = index == checkTimesMs.lastIndex
+                    performImpactCheck(token, targetNormX, targetNormY, isFinalCheck)
+                },
+                delayMs,
+            )
+        }
+    }
+
+    private fun performImpactCheck(
+        token: Int,
+        targetNormX: Float,
+        targetNormY: Float,
+        isFinalCheck: Boolean,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || visionExecutor.isShutdown) {
+            if (isFinalCheck) finalizeImpactLearning(token, targetNormX, targetNormY)
+            return
+        }
+
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            visionExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    val obs = ImpactTracker.trackFromScreenshot(screenshot, targetNormX, targetNormY)
+                    mainHandler.post {
+                        if (!isRunning || token != activeSequenceToken) return@post
+
+                        if (obs.impactX != null && obs.impactY != null) {
+                            if (obs.isExplosion || !shotSawExplosion) {
+                                shotBestImpactX = obs.impactX
+                                shotBestImpactY = obs.impactY
+                            }
+                            if (obs.isExplosion) {
+                                shotSawExplosion = true
+                            }
+                            showImpactMarker(obs.impactX, obs.impactY)
+                        }
+                        if (obs.enemyDisappeared) {
+                            shotEnemyDisappeared = true
+                        }
+
+                        if (isFinalCheck) {
+                            finalizeImpactLearning(token, targetNormX, targetNormY)
+                        }
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    mainHandler.post {
+                        if (isFinalCheck && isRunning && token == activeSequenceToken) {
+                            finalizeImpactLearning(token, targetNormX, targetNormY)
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    private fun finalizeImpactLearning(
+        token: Int,
+        targetNormX: Float,
+        targetNormY: Float,
+    ) {
+        if (!isRunning || token != activeSequenceToken) return
+
+        val trackedX = shotBestImpactX
+        val trackedY = shotBestImpactY
+
+        if (trackedX != null && trackedY != null) {
+            showImpactMarker(trackedX, trackedY)
+            BallisticSolver.learnFromImpact(
+                targetX = targetNormX,
+                targetY = targetNormY,
+                impactX = trackedX,
+                impactY = trackedY,
+                enemyDisappeared = shotEnemyDisappeared,
+                context = this,
+            )
+            updateLearnedFactorDisplay()
+        } else if (shotEnemyDisappeared) {
+            BallisticSolver.learnFromImpact(
+                targetX = targetNormX,
+                targetY = targetNormY,
+                impactX = targetNormX,
+                impactY = targetNormY,
+                enemyDisappeared = true,
+                context = this,
+            )
+            updateLearnedFactorDisplay()
+        }
+
+        val remainingCooldown = max(140L, cooldownOptionsMs[cooldownIndex] - IMPACT_CHECK_OFFSETS_MS.last())
+        scheduleNextCycle(token, remainingCooldown)
     }
 
     private fun buildPostShotTapQueue(
@@ -830,6 +1089,8 @@ class CatapultAccessibilityService : AccessibilityService() {
         (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        private const val MARKER_SIZE_DP = 36
+        private val IMPACT_CHECK_OFFSETS_MS = longArrayOf(380L, 620L, 860L)
         private const val IDLE_RESCAN_DELAY_MS = 650L
         private const val EXPLORATORY_SWEEP_INTERVAL = 6
         private const val SAME_TARGET_TOLERANCE_X = 0.055f
