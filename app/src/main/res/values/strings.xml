@@ -1,23 +1,34 @@
 <resources>
     <string name="app_name">CatapultAutoBot</string>
     <string name="accessibility_service_label">CatapultAutoBot — التحكم التلقائي</string>
-    <string name="accessibility_service_description">يعرض شريط تحكم عائم مدمج وينفذ إيماءات السحب والمهارات في ألعاب المنجنيق باستخدام معادلات المقذوفات.</string>
+    <string name="accessibility_service_description">يلتقط الشاشة بسرعة عالية ويوجه المنجنيق عبر شبكة معايرة مكانية وتنفيذ الإيماءات تلقائياً.</string>
 
-    <string name="hero_subtitle">نظام التوجيه الباليستي التلقائي</string>
+    <string name="hero_subtitle">نظام الرؤية عالية السرعة والتعلّم المكاني</string>
     <string name="service_status_title">حالة خدمة إمكانية الوصول</string>
     <string name="service_status_enabled">الخدمة مفعّلة وجاهزة للعمل</string>
     <string name="service_status_disabled">الخدمة غير مفعّلة حالياً</string>
-    <string name="service_status_hint_enabled">يمكنك الآن فتح اللعبة واستخدام شريط التحكم العائم للتشغيل والمعايرة.</string>
-    <string name="service_status_hint_disabled">فعّل خدمة CatapultAutoBot من إعدادات إمكانية الوصول لإظهار شريط التحكم العائم.</string>
+    <string name="service_status_hint_enabled">شريط التحكم العائم واللمس التلقائي جاهزان الآن.</string>
+    <string name="service_status_hint_disabled">فعّل خدمة CatapultAutoBot من إعدادات إمكانية الوصول لتشغيل الروبوت.</string>
     <string name="open_accessibility_settings">فتح إعدادات إمكانية الوصول</string>
 
-    <string name="features_section_title">قدرات الرؤية الذكية والشريط العائم</string>
-    <string name="feature_ballistic_title">رؤية حاسوبية وتصحيح ذاتي</string>
-    <string name="feature_ballistic_desc" formatted="false">يلتقط الشاشة ويكتشف الأعداء والمنجنيق مع تجاهل البوابات، ويصحح المدى تلقائياً عند الإخفاق مع معايرة ±0.6%.</string>
-    <string name="feature_skills_title">إدارة المهارات وصحة البرج</string>
-    <string name="feature_skills_desc" formatted="false">يفعّل الإصلاح عند انخفاض الصحة عن 65% أو كل 8 طلقات، والمهارة الزرقاء والحمراء تلقائياً حسب الخطر.</string>
-    <string name="feature_calibration_title">معايرة القوة والسرعة</string>
-    <string name="feature_calibration_desc" formatted="false">أوضاع (ذكي/شامل/أرضي/طائر)، عداد أعداء حي، ومعايرة القوة (75%–130%) وسرعة الإطلاق (1.0s/1.4s/1.9s).</string>
+    <string name="capture_status_title">محرك الرؤية فائق السرعة (15-20 FPS)</string>
+    <string name="capture_status_active">التقاط الشاشة السريع نشط</string>
+    <string name="capture_status_inactive">وضع التقاط الشاشة السريع متوقف</string>
+    <string name="capture_status_hint_active">يتم تحليل الإطارات باستمرار عبر MediaProjection بدقة مضغوطة 2x.</string>
+    <string name="capture_status_hint_inactive">امنح إذن التقاط الشاشة لتتبع الصخور والانفجارات لحظياً بدون حدود تأخير.</string>
+    <string name="start_screen_capture">تفعيل الالتقاط السريع (MediaProjection)</string>
+    <string name="stop_screen_capture">إيقاف الالتقاط السريع</string>
+
+    <string name="capture_notification_channel_name">خدمة الرؤية السريعة</string>
+    <string name="capture_notification_text">جاري تحليل ساحة المعركة بسرعة 15-20 إطار/ثانية</string>
+
+    <string name="features_section_title">القدرات الذكية</string>
+    <string name="feature_ballistic_title">كشف الحركة والظلال</string>
+    <string name="feature_ballistic_desc">يدمج طرح الخلفية المتحركة مع تحليل ظلال الأعداء وتجاهل البوابات الزرقاء.</string>
+    <string name="feature_skills_title">شبكة المعايرة المكانية 8×5</string>
+    <string name="feature_skills_desc">استيفاء خطي ثنائي مستمر وتعلّم ذاتي لكل خلية في الشاشة مع حفظ تلقائي.</string>
+    <string name="feature_calibration_title">شريط تحكم ومؤشرات حية</string>
+    <string name="feature_calibration_desc" formatted="false">علامة ◎ للهدف و✕ لنقطة السقوط، مع تحكم في القوة (75%–130%) والسرعة والمهارات.</string>
 
     <string name="overlay_play">▶ تشغيل</string>
     <string name="overlay_pause">⏸ إيقاف</string>

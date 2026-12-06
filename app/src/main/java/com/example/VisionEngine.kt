@@ -1,0 +1,666 @@
+package com.example
+
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+data class VisionTargetCandidate(
+    val normX: Float,
+    val normY: Float,
+    val isAirPlatform: Boolean,
+    val hasPairedCart: Boolean,
+    val hasMotion: Boolean,
+    val threatScore: Float,
+    val pointCount: Int,
+)
+
+data class VisionDetectionResult(
+    val targets: List<VisionTargetCandidate>,
+    val enemyCount: Int,
+    val towerHealthRatio: Float,
+)
+
+data class VisionImpactResult(
+    val impactX: Float?,
+    val impactY: Float?,
+    val isExplosion: Boolean,
+    val isMovingBoulder: Boolean,
+    val enemyDisappeared: Boolean,
+)
+
+object VisionEngine {
+    // Right playfield ROI for enemy detection
+    const val ENEMY_X_MIN_RATIO = 0.38f
+    const val ENEMY_X_MAX_RATIO = 0.93f
+    const val ENEMY_Y_MIN_RATIO = 0.22f
+    const val ENEMY_Y_MAX_RATIO = 0.84f
+
+    // Impact & projectile tracking ROI
+    const val IMPACT_X_MIN_RATIO = 0.25f
+    const val IMPACT_X_MAX_RATIO = 0.95f
+    const val IMPACT_Y_MIN_RATIO = 0.15f
+    const val IMPACT_Y_MAX_RATIO = 0.85f
+
+    // Top HUD tower red health bar ROI
+    const val HUD_HEALTH_X_MIN_RATIO = 0.34f
+    const val HUD_HEALTH_X_MAX_RATIO = 0.42f
+    const val HUD_HEALTH_Y_MIN_RATIO = 0.08f
+    const val HUD_HEALTH_Y_MAX_RATIO = 0.10f
+
+    private const val MOTION_LUMA_THRESHOLD = 18
+    private const val BG_DIFF_THRESHOLD = 22
+    private const val MOTION_HOLD_FRAMES = 12
+
+    private const val AIR_PLATFORM_THRESHOLD_Y = 0.65f
+    private const val MIN_DARK_CLUSTER_POINTS = 3
+    private const val MIN_CART_CLUSTER_POINTS = 3
+    private const val PORTAL_CYAN_THRESHOLD_COUNT = 3
+
+    private const val MIN_EXPLOSION_POINTS = 3
+    private const val MIN_BOULDER_POINTS = 2
+    private const val MAX_BOULDER_POINTS = 120
+    private const val MAX_BOULDER_WIDTH_RATIO = 0.065f
+    private const val MAX_BOULDER_HEIGHT_RATIO = 0.095f
+    private const val TOWER_EXCLUSION_X_RATIO = 0.35f
+    private const val TOWER_EXCLUSION_Y_RATIO = 0.35f
+
+    // Rolling motion history buffers for the enemy playfield ROI
+    private var lastFrameW = 0
+    private var lastFrameH = 0
+    private var prevPlayfieldLuma: IntArray? = null
+    private var rollingBgLuma: IntArray? = null
+    private var motionDecayFrames: ByteArray? = null
+
+    // Previous frame luma for rapid (~60ms) projectile motion differencing
+    private var prevImpactW = 0
+    private var prevImpactH = 0
+    private var prevImpactLuma: IntArray? = null
+
+    private data class ClusterBox(
+        var minX: Int,
+        var maxX: Int,
+        var minY: Int,
+        var maxY: Int,
+        var sumX: Long,
+        var sumY: Long,
+        var pointCount: Int,
+        var movingPoints: Int,
+    ) {
+        val centerX: Float get() = sumX.toFloat() / pointCount
+        val centerY: Float get() = sumY.toFloat() / pointCount
+        val width: Int get() = maxX - minX
+        val height: Int get() = maxY - minY
+
+        fun addPoint(x: Int, y: Int, isMoving: Boolean) {
+            minX = min(minX, x)
+            maxX = max(maxX, x)
+            minY = min(minY, y)
+            maxY = max(maxY, y)
+            sumX += x
+            sumY += y
+            pointCount++
+            if (isMoving) movingPoints++
+        }
+
+        fun mergeWith(other: ClusterBox) {
+            minX = min(minX, other.minX)
+            maxX = max(maxX, other.maxX)
+            minY = min(minY, other.minY)
+            maxY = max(maxY, other.maxY)
+            sumX += other.sumX
+            sumY += other.sumY
+            pointCount += other.pointCount
+            movingPoints += other.movingPoints
+        }
+
+        fun isNear(x: Int, y: Int, radiusX: Int, radiusY: Int): Boolean =
+            x >= (minX - radiusX) &&
+                x <= (maxX + radiusX) &&
+                y >= (minY - radiusY) &&
+                y <= (maxY + radiusY)
+
+        fun overlapsExpanded(other: ClusterBox, radiusX: Int, radiusY: Int): Boolean =
+            minX <= (other.maxX + radiusX) &&
+                maxX >= (other.minX - radiusX) &&
+                minY <= (other.maxY + radiusY) &&
+                maxY >= (other.minY - radiusY)
+    }
+
+    @Synchronized
+    fun resetMotionHistory() {
+        lastFrameW = 0
+        lastFrameH = 0
+        prevPlayfieldLuma = null
+        rollingBgLuma = null
+        motionDecayFrames = null
+        prevImpactW = 0
+        prevImpactH = 0
+        prevImpactLuma = null
+    }
+
+    @Synchronized
+    fun detectEnemies(frame: CapturedFrame): VisionDetectionResult {
+        val width = frame.width
+        val height = frame.height
+        val pixels = frame.argbPixels
+        if (width <= 0 || height <= 0 || pixels.size < width * height) {
+            return VisionDetectionResult(emptyList(), 0, 1.0f)
+        }
+
+        val scanLeft = (width * ENEMY_X_MIN_RATIO).toInt().coerceIn(0, width - 1)
+        val scanRight = (width * ENEMY_X_MAX_RATIO).toInt().coerceIn(scanLeft + 1, width)
+        val scanTop = (height * ENEMY_Y_MIN_RATIO).toInt().coerceIn(0, height - 1)
+        val scanBottom = (height * ENEMY_Y_MAX_RATIO).toInt().coerceIn(scanTop + 1, height)
+
+        val roiW = scanRight - scanLeft
+        val roiH = scanBottom - scanTop
+        val roiSize = roiW * roiH
+
+        val hasBaseline = (lastFrameW == width && lastFrameH == height && prevPlayfieldLuma?.size == roiSize)
+        if (!hasBaseline) {
+            lastFrameW = width
+            lastFrameH = height
+            prevPlayfieldLuma = IntArray(roiSize)
+            rollingBgLuma = IntArray(roiSize)
+            motionDecayFrames = ByteArray(roiSize)
+        }
+
+        val prevLuma = prevPlayfieldLuma!!
+        val bgLuma = rollingBgLuma!!
+        val decay = motionDecayFrames!!
+
+        val step = (width / 320).coerceIn(2, 6)
+        val mergeRadiusX = max(12, (width * 0.022f).toInt())
+        val mergeRadiusY = max(12, (height * 0.038f).toInt())
+
+        val darkClusters = mutableListOf<ClusterBox>()
+        val cartClusters = mutableListOf<ClusterBox>()
+
+        var localY = 0
+        while (localY < roiH) {
+            val absY = scanTop + localY
+            val frameRow = absY * width
+            val roiRow = localY * roiW
+
+            var localX = 0
+            while (localX < roiW) {
+                val absX = scanLeft + localX
+                val roiIdx = roiRow + localX
+                val pixel = pixels[frameRow + absX]
+
+                val r = (pixel ushr 16) and 0xFF
+                val g = (pixel ushr 8) and 0xFF
+                val b = pixel and 0xFF
+                val luma = (r * 77 + g * 150 + b * 29) ushr 8
+
+                val isDeepBlack = isDeepBlackStickmanPixel(r, g, b)
+                val isCart = !isDeepBlack && isWarmBrownCartPixel(r, g, b)
+
+                val isMoving: Boolean
+                if (!hasBaseline) {
+                    prevLuma[roiIdx] = luma
+                    bgLuma[roiIdx] = luma
+                    decay[roiIdx] = 0
+                    isMoving = true
+                } else {
+                    val frameDiff = abs(luma - prevLuma[roiIdx])
+                    val bgDiff = abs(luma - bgLuma[roiIdx])
+                    val activeMotion = frameDiff > MOTION_LUMA_THRESHOLD || bgDiff > BG_DIFF_THRESHOLD
+                    if (activeMotion) {
+                        decay[roiIdx] = MOTION_HOLD_FRAMES.toByte()
+                    } else if (decay[roiIdx] > 0) {
+                        decay[roiIdx] = (decay[roiIdx].toInt() - 1).toByte()
+                    }
+                    isMoving = decay[roiIdx] > 0
+                    prevLuma[roiIdx] = luma
+                    // Do not absorb deep-black silhouettes quickly into background
+                    if (!isDeepBlack && !activeMotion) {
+                        bgLuma[roiIdx] = (bgLuma[roiIdx] * 15 + luma) ushr 4
+                    }
+                }
+
+                if (isDeepBlack) {
+                    addToCluster(darkClusters, absX, absY, isMoving, mergeRadiusX, mergeRadiusY)
+                } else if (isCart) {
+                    addToCluster(cartClusters, absX, absY, isMoving, mergeRadiusX, mergeRadiusY)
+                }
+
+                localX += step
+            }
+            localY += step
+        }
+
+        consolidateClusters(darkClusters, mergeRadiusX, mergeRadiusY)
+        consolidateClusters(cartClusters, mergeRadiusX, mergeRadiusY)
+
+        val minFootprintPx = max(step, (min(width, height) * 0.011f).toInt())
+
+        val validCarts = cartClusters.filter {
+            it.pointCount >= MIN_CART_CLUSTER_POINTS &&
+                (it.width >= minFootprintPx || it.height >= minFootprintPx)
+        }
+
+        val validDark = darkClusters.filter { cluster ->
+            val bigEnough = cluster.pointCount >= MIN_DARK_CLUSTER_POINTS &&
+                (cluster.width >= minFootprintPx || cluster.height >= minFootprintPx)
+            val motionOk = !hasBaseline || cluster.movingPoints > 0
+            bigEnough && motionOk && !hasPortalCyanRing(
+                pixels = pixels,
+                frameW = width,
+                frameH = height,
+                cluster = cluster,
+                ringMarginX = max(8, (width * 0.016f).toInt()),
+                ringMarginY = max(8, (height * 0.026f).toInt()),
+                step = max(2, step / 2),
+            )
+        }
+
+        val candidates = buildRankedCandidates(
+            darkClusters = validDark,
+            cartClusters = validCarts,
+            width = width,
+            height = height,
+        )
+
+        val healthRatio = estimateTowerHealthRatio(pixels, width, height)
+
+        return VisionDetectionResult(
+            targets = candidates,
+            enemyCount = candidates.size,
+            towerHealthRatio = healthRatio,
+        )
+    }
+
+    @Synchronized
+    fun trackImpactFrame(
+        frame: CapturedFrame,
+        targetNormX: Float? = null,
+        targetNormY: Float? = null,
+    ): VisionImpactResult {
+        val width = frame.width
+        val height = frame.height
+        val pixels = frame.argbPixels
+        if (width <= 0 || height <= 0 || pixels.size < width * height) {
+            return VisionImpactResult(null, null, isExplosion = false, isMovingBoulder = false, enemyDisappeared = false)
+        }
+
+        val scanLeft = (width * IMPACT_X_MIN_RATIO).toInt().coerceIn(0, width - 1)
+        val scanRight = (width * IMPACT_X_MAX_RATIO).toInt().coerceIn(scanLeft + 1, width)
+        val scanTop = (height * IMPACT_Y_MIN_RATIO).toInt().coerceIn(0, height - 1)
+        val scanBottom = (height * IMPACT_Y_MAX_RATIO).toInt().coerceIn(scanTop + 1, height)
+
+        val roiW = scanRight - scanLeft
+        val roiH = scanBottom - scanTop
+        val roiSize = roiW * roiH
+
+        val hasPrev = (prevImpactW == width && prevImpactH == height && prevImpactLuma?.size == roiSize)
+        if (!hasPrev) {
+            prevImpactW = width
+            prevImpactH = height
+            prevImpactLuma = IntArray(roiSize)
+        }
+        val prevLuma = prevImpactLuma!!
+
+        val step = (width / 320).coerceIn(2, 5)
+        val mergeRadiusX = max(10, (width * 0.020f).toInt())
+        val mergeRadiusY = max(10, (height * 0.032f).toInt())
+        val towerExcludeX = (width * TOWER_EXCLUSION_X_RATIO).toInt()
+        val towerExcludeY = (height * TOWER_EXCLUSION_Y_RATIO).toInt()
+
+        val explosionClusters = mutableListOf<ClusterBox>()
+        val boulderClusters = mutableListOf<ClusterBox>()
+
+        var localY = 0
+        while (localY < roiH) {
+            val absY = scanTop + localY
+            val frameRow = absY * width
+            val roiRow = localY * roiW
+
+            var localX = 0
+            while (localX < roiW) {
+                val absX = scanLeft + localX
+                val roiIdx = roiRow + localX
+                val pixel = pixels[frameRow + absX]
+
+                val r = (pixel ushr 16) and 0xFF
+                val g = (pixel ushr 8) and 0xFF
+                val b = pixel and 0xFF
+                val luma = (r * 77 + g * 150 + b * 29) ushr 8
+
+                val isMoving = !hasPrev || abs(luma - prevLuma[roiIdx]) > 16
+                prevLuma[roiIdx] = luma
+
+                if (isExplosionPixel(r, g, b)) {
+                    addToCluster(explosionClusters, absX, absY, isMoving, mergeRadiusX, mergeRadiusY)
+                } else if (isGrayBoulderPixel(r, g, b) &&
+                    !(absX < towerExcludeX && absY > towerExcludeY) &&
+                    isMoving
+                ) {
+                    addToCluster(boulderClusters, absX, absY, true, mergeRadiusX, mergeRadiusY)
+                }
+                localX += step
+            }
+            localY += step
+        }
+
+        consolidateClusters(explosionClusters, mergeRadiusX, mergeRadiusY)
+        consolidateClusters(boulderClusters, mergeRadiusX, mergeRadiusY)
+
+        val validExplosion = explosionClusters
+            .filter { it.pointCount >= MIN_EXPLOSION_POINTS }
+            .maxByOrNull { it.pointCount }
+
+        val maxBoulderW = (width * MAX_BOULDER_WIDTH_RATIO).toInt().coerceAtLeast(16)
+        val maxBoulderH = (height * MAX_BOULDER_HEIGHT_RATIO).toInt().coerceAtLeast(16)
+        val validBoulder = boulderClusters
+            .filter {
+                it.pointCount in MIN_BOULDER_POINTS..MAX_BOULDER_POINTS &&
+                    it.width <= maxBoulderW &&
+                    it.height <= maxBoulderH
+            }
+            .maxByOrNull { it.centerX }
+
+        val chosen = validExplosion ?: validBoulder
+        val impactX = chosen?.let { (it.centerX / width).coerceIn(0f, 1f) }
+        val impactY = chosen?.let { (it.centerY / height).coerceIn(0f, 1f) }
+
+        val enemyDisappeared = if (targetNormX != null && targetNormY != null) {
+            isEnemyDisappearedAt(pixels, width, height, targetNormX, targetNormY)
+        } else {
+            false
+        }
+
+        return VisionImpactResult(
+            impactX = impactX,
+            impactY = impactY,
+            isExplosion = validExplosion != null,
+            isMovingBoulder = validExplosion == null && validBoulder != null,
+            enemyDisappeared = enemyDisappeared,
+        )
+    }
+
+    internal fun isDeepBlackStickmanPixel(r: Int, g: Int, b: Int): Boolean =
+        r < 35 && g < 35 && b < 35
+
+    internal fun isWarmBrownCartPixel(r: Int, g: Int, b: Int): Boolean =
+        r > 95 && g in 55..135 && b < 65 && (r - b) > 40
+
+    internal fun isPortalCyanPixel(r: Int, g: Int, b: Int): Boolean =
+        b > 165 && g > 125 && r < 90
+
+    internal fun isExplosionPixel(r: Int, g: Int, b: Int): Boolean =
+        r > 200 && g in 80..195 && b < 75
+
+    internal fun isGrayBoulderPixel(r: Int, g: Int, b: Int): Boolean {
+        if (r !in 55..110 || g !in 55..110 || b !in 55..110) return false
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        return (maxC - minC) <= 22
+    }
+
+    private fun isEnemyDisappearedAt(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        targetNormX: Float,
+        targetNormY: Float,
+    ): Boolean {
+        val cx = (targetNormX * width).toInt()
+        val cy = (targetNormY * height).toInt()
+        val rx = (width * 0.045f).toInt().coerceAtLeast(10)
+        val ry = (height * 0.065f).toInt().coerceAtLeast(10)
+
+        val left = (cx - rx).coerceIn(0, width - 1)
+        val right = (cx + rx).coerceIn(left + 1, width)
+        val top = (cy - ry).coerceIn(0, height - 1)
+        val bottom = (cy + ry).coerceIn(top + 1, height)
+
+        val step = max(2, width / 480)
+        var darkCount = 0
+        var y = top
+        while (y < bottom) {
+            val row = y * width
+            var x = left
+            while (x < right) {
+                val pixel = pixels[row + x]
+                if (isDeepBlackStickmanPixel(
+                        (pixel ushr 16) and 0xFF,
+                        (pixel ushr 8) and 0xFF,
+                        pixel and 0xFF,
+                    )
+                ) {
+                    darkCount++
+                    if (darkCount >= 3) return false
+                }
+                x += step
+            }
+            y += step
+        }
+        return true
+    }
+
+    private fun hasPortalCyanRing(
+        pixels: IntArray,
+        frameW: Int,
+        frameH: Int,
+        cluster: ClusterBox,
+        ringMarginX: Int,
+        ringMarginY: Int,
+        step: Int,
+    ): Boolean {
+        val outerMinX = (cluster.minX - ringMarginX).coerceIn(0, frameW - 1)
+        val outerMaxX = (cluster.maxX + ringMarginX).coerceIn(0, frameW - 1)
+        val outerMinY = (cluster.minY - ringMarginY).coerceIn(0, frameH - 1)
+        val outerMaxY = (cluster.maxY + ringMarginY).coerceIn(0, frameH - 1)
+
+        var cyanCount = 0
+        var y = outerMinY
+        while (y <= outerMaxY) {
+            val row = y * frameW
+            var x = outerMinX
+            while (x <= outerMaxX) {
+                val insideCore = x in cluster.minX..cluster.maxX && y in cluster.minY..cluster.maxY
+                if (!insideCore) {
+                    val pixel = pixels[row + x]
+                    if (isPortalCyanPixel(
+                            (pixel ushr 16) and 0xFF,
+                            (pixel ushr 8) and 0xFF,
+                            pixel and 0xFF,
+                        )
+                    ) {
+                        cyanCount++
+                        if (cyanCount >= PORTAL_CYAN_THRESHOLD_COUNT) {
+                            return true
+                        }
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+        return false
+    }
+
+    private fun buildRankedCandidates(
+        darkClusters: List<ClusterBox>,
+        cartClusters: List<ClusterBox>,
+        width: Int,
+        height: Int,
+    ): List<VisionTargetCandidate> {
+        val usedCarts = BooleanArray(cartClusters.size)
+        val candidates = mutableListOf<VisionTargetCandidate>()
+
+        val pairMaxDx = width * 0.055f
+        val pairMaxDyAbove = height * 0.035f
+        val pairMaxDyBelow = height * 0.085f
+
+        for (dark in darkClusters) {
+            var pairedIdx = -1
+            var bestDx = Float.MAX_VALUE
+            for (cIdx in cartClusters.indices) {
+                val cart = cartClusters[cIdx]
+                val dx = abs(dark.centerX - cart.centerX)
+                val dy = cart.centerY - dark.centerY
+                if (dx <= pairMaxDx && dy >= -pairMaxDyAbove && dy <= pairMaxDyBelow && dx < bestDx) {
+                    bestDx = dx
+                    pairedIdx = cIdx
+                }
+            }
+
+            val hasPairedCart = pairedIdx >= 0
+            val aimX: Float
+            val aimY: Float
+            val totalPoints: Int
+            var hasMotion = dark.movingPoints > 0
+
+            if (hasPairedCart) {
+                usedCarts[pairedIdx] = true
+                val cart = cartClusters[pairedIdx]
+                hasMotion = hasMotion || cart.movingPoints > 0
+                aimX = ((dark.centerX * 0.6f + cart.centerX * 0.4f) / width).coerceIn(0f, 1f)
+                aimY = ((dark.centerY * 0.65f + cart.centerY * 0.35f) / height).coerceIn(0f, 1f)
+                totalPoints = dark.pointCount + cart.pointCount
+            } else {
+                aimX = (dark.centerX / width).coerceIn(0f, 1f)
+                aimY = (dark.centerY / height).coerceIn(0f, 1f)
+                totalPoints = dark.pointCount
+            }
+
+            candidates.add(
+                createCandidate(
+                    normX = aimX,
+                    normY = aimY,
+                    hasPairedCart = hasPairedCart,
+                    hasMotion = hasMotion,
+                    pointCount = totalPoints,
+                ),
+            )
+        }
+
+        for (cIdx in cartClusters.indices) {
+            if (!usedCarts[cIdx]) {
+                val cart = cartClusters[cIdx]
+                if (cart.movingPoints > 0) {
+                    candidates.add(
+                        createCandidate(
+                            normX = (cart.centerX / width).coerceIn(0f, 1f),
+                            normY = (cart.centerY / height).coerceIn(0f, 1f),
+                            hasPairedCart = false,
+                            hasMotion = true,
+                            pointCount = cart.pointCount,
+                        ),
+                    )
+                }
+            }
+        }
+
+        return candidates.sortedByDescending { it.threatScore }
+    }
+
+    private fun createCandidate(
+        normX: Float,
+        normY: Float,
+        hasPairedCart: Boolean,
+        hasMotion: Boolean,
+        pointCount: Int,
+    ): VisionTargetCandidate {
+        val isAirPlatform = normY < AIR_PLATFORM_THRESHOLD_Y
+        val proximityBonus = (1.0f - normX).coerceIn(0f, 1f) * 350f
+        val pairedBonus = if (hasPairedCart) 500f else 0f
+        val platformBonus = if (isAirPlatform) 180f else 0f
+        val motionBonus = if (hasMotion) 120f else 0f
+        val densityBonus = min(pointCount, 40) * 2f
+
+        return VisionTargetCandidate(
+            normX = normX,
+            normY = normY,
+            isAirPlatform = isAirPlatform,
+            hasPairedCart = hasPairedCart,
+            hasMotion = hasMotion,
+            threatScore = pairedBonus + proximityBonus + platformBonus + motionBonus + densityBonus,
+            pointCount = pointCount,
+        )
+    }
+
+    private fun estimateTowerHealthRatio(pixels: IntArray, width: Int, height: Int): Float {
+        val hudLeft = (width * HUD_HEALTH_X_MIN_RATIO).toInt().coerceIn(0, width - 1)
+        val hudRight = (width * HUD_HEALTH_X_MAX_RATIO).toInt().coerceIn(hudLeft + 1, width)
+        val hudTop = (height * HUD_HEALTH_Y_MIN_RATIO).toInt().coerceIn(0, height - 1)
+        val hudBottom = (height * HUD_HEALTH_Y_MAX_RATIO).toInt().coerceIn(hudTop + 1, height)
+
+        val colStep = max(1, (hudRight - hudLeft) / 36)
+        var totalCols = 0
+        var redCols = 0
+
+        var x = hudLeft
+        while (x < hudRight) {
+            totalCols++
+            var hasRed = false
+            for (y in hudTop until hudBottom) {
+                val pixel = pixels[y * width + x]
+                val r = (pixel ushr 16) and 0xFF
+                val g = (pixel ushr 8) and 0xFF
+                val b = pixel and 0xFF
+                if (r > 150 && g < 85 && b < 85 && (r - g) > 70) {
+                    hasRed = true
+                    break
+                }
+            }
+            if (hasRed) redCols++
+            x += colStep
+        }
+
+        if (totalCols == 0) return 1.0f
+        return (redCols.toFloat() / totalCols.toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun addToCluster(
+        clusters: MutableList<ClusterBox>,
+        x: Int,
+        y: Int,
+        isMoving: Boolean,
+        radiusX: Int,
+        radiusY: Int,
+    ) {
+        for (i in clusters.indices) {
+            if (clusters[i].isNear(x, y, radiusX, radiusY)) {
+                clusters[i].addPoint(x, y, isMoving)
+                return
+            }
+        }
+        clusters.add(
+            ClusterBox(
+                minX = x,
+                maxX = x,
+                minY = y,
+                maxY = y,
+                sumX = x.toLong(),
+                sumY = y.toLong(),
+                pointCount = 1,
+                movingPoints = if (isMoving) 1 else 0,
+            ),
+        )
+    }
+
+    private fun consolidateClusters(
+        clusters: MutableList<ClusterBox>,
+        radiusX: Int,
+        radiusY: Int,
+    ) {
+        var i = 0
+        while (i < clusters.size) {
+            var mergedAny = false
+            var j = i + 1
+            while (j < clusters.size) {
+                if (clusters[i].overlapsExpanded(clusters[j], radiusX, radiusY)) {
+                    clusters[i].mergeWith(clusters[j])
+                    clusters.removeAt(j)
+                    mergedAny = true
+                } else {
+                    j++
+                }
+            }
+            if (!mergedAny) i++
+        }
+    }
+}

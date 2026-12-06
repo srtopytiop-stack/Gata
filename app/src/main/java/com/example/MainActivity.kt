@@ -1,16 +1,20 @@
 package com.example
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
+import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
@@ -38,7 +42,9 @@ import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GpsFixed
-import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,6 +52,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -77,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CatapultAutoBotTheme
 import com.example.ui.theme.CoralContainer
@@ -131,6 +139,16 @@ fun CatapultHomeScreen() {
     var isServiceEnabled by remember {
         mutableStateOf(isCatapultAccessibilityServiceEnabled(context))
     }
+    val isCaptureActive by ScreenCaptureManager.isCapturing.collectAsStateWithLifecycle()
+
+    val projectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            ScreenCaptureService.start(context, result.resultCode, data)
+        }
+    }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
@@ -144,6 +162,7 @@ fun CatapultHomeScreen() {
 
     CatapultHomeContent(
         isServiceEnabled = isServiceEnabled,
+        isCaptureActive = isCaptureActive,
         onOpenAccessibilitySettings = {
             context.startActivity(
                 Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
@@ -151,19 +170,35 @@ fun CatapultHomeScreen() {
                 },
             )
         },
+        onToggleScreenCapture = {
+            if (isCaptureActive) {
+                ScreenCaptureService.stop(context)
+            } else {
+                val projectionManager =
+                    context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                projectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+            }
+        },
     )
 }
 
 @Composable
 fun CatapultHomeContent(
     isServiceEnabled: Boolean,
+    isCaptureActive: Boolean,
     onOpenAccessibilitySettings: () -> Unit,
+    onToggleScreenCapture: () -> Unit,
 ) {
-    val glowColor = if (isServiceEnabled) EmeraldActive else AmberGold
-    val animatedBorderColor by animateColorAsState(
+    val glowColor = if (isServiceEnabled && isCaptureActive) EmeraldActive else AmberGold
+    val animatedAccessibilityBorder by animateColorAsState(
         targetValue = if (isServiceEnabled) EmeraldActive else AmberGold,
         animationSpec = spring(),
-        label = "status_border_color",
+        label = "accessibility_border_color",
+    )
+    val animatedCaptureBorder by animateColorAsState(
+        targetValue = if (isCaptureActive) EmeraldActive else SkyAccent,
+        animationSpec = spring(),
+        label = "capture_border_color",
     )
 
     Scaffold(
@@ -197,14 +232,20 @@ fun CatapultHomeContent(
                     .widthIn(max = 600.dp)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 HeaderSection()
 
-                StatusCard(
+                AccessibilityStatusCard(
                     isServiceEnabled = isServiceEnabled,
-                    borderColor = animatedBorderColor,
+                    borderColor = animatedAccessibilityBorder,
                     onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                )
+
+                ScreenCaptureCard(
+                    isCaptureActive = isCaptureActive,
+                    borderColor = animatedCaptureBorder,
+                    onToggleScreenCapture = onToggleScreenCapture,
                 )
 
                 Text(
@@ -222,13 +263,13 @@ fun CatapultHomeContent(
                         description = stringResource(R.string.feature_ballistic_desc),
                     )
                     CapabilityCard(
-                        icon = Icons.Rounded.AutoFixHigh,
+                        icon = Icons.Rounded.GridOn,
                         accentColor = SkyAccent,
                         title = stringResource(R.string.feature_skills_title),
                         description = stringResource(R.string.feature_skills_desc),
                     )
                     CapabilityCard(
-                        icon = Icons.Rounded.Speed,
+                        icon = Icons.Rounded.AutoFixHigh,
                         accentColor = EmeraldActive,
                         title = stringResource(R.string.feature_calibration_title),
                         description = stringResource(R.string.feature_calibration_desc),
@@ -281,7 +322,7 @@ private fun HeaderSection() {
 }
 
 @Composable
-private fun StatusCard(
+private fun AccessibilityStatusCard(
     isServiceEnabled: Boolean,
     borderColor: Color,
     onOpenAccessibilitySettings: () -> Unit,
@@ -301,8 +342,8 @@ private fun StatusCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -337,7 +378,7 @@ private fun StatusCard(
                         imageVector = statusIcon,
                         contentDescription = null,
                         tint = badgeContent,
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier.size(22.dp),
                     )
                     Text(
                         text = stringResource(
@@ -362,7 +403,7 @@ private fun StatusCard(
                         R.string.service_status_hint_disabled
                     },
                 ),
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
             )
 
@@ -370,7 +411,7 @@ private fun StatusCard(
                 onClick = onOpenAccessibilitySettings,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(54.dp)
+                    .height(52.dp)
                     .testTag("open_accessibility_settings_button"),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -388,6 +429,134 @@ private fun StatusCard(
                     text = stringResource(R.string.open_accessibility_settings),
                     style = MaterialTheme.typography.labelLarge,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScreenCaptureCard(
+    isCaptureActive: Boolean,
+    borderColor: Color,
+    onToggleScreenCapture: () -> Unit,
+) {
+    val badgeBg = if (isCaptureActive) EmeraldContainer else SlateSurfaceElevated
+    val badgeContent = if (isCaptureActive) EmeraldActive else SkyAccent
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("screen_capture_card"),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = SlateSurface),
+        border = BorderStroke(1.5.dp, borderColor.copy(alpha = 0.65f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.capture_status_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(badgeContent),
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = badgeBg,
+                border = BorderStroke(1.dp, badgeContent.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = null,
+                        tint = badgeContent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = stringResource(
+                            if (isCaptureActive) R.string.capture_status_active else R.string.capture_status_inactive,
+                        ),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = badgeContent,
+                        modifier = Modifier.testTag("capture_status_text"),
+                    )
+                }
+            }
+
+            Text(
+                text = stringResource(
+                    if (isCaptureActive) R.string.capture_status_hint_active else R.string.capture_status_hint_inactive,
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+            )
+
+            if (isCaptureActive) {
+                OutlinedButton(
+                    onClick = onToggleScreenCapture,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("toggle_screen_capture_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, CoralInactive.copy(alpha = 0.7f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CoralInactive),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.StopCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text(
+                        text = stringResource(R.string.stop_screen_capture),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            } else {
+                Button(
+                    onClick = onToggleScreenCapture,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("toggle_screen_capture_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SkyAccent,
+                        contentColor = ObsidianBg,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text(
+                        text = stringResource(R.string.start_screen_capture),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
             }
         }
     }
@@ -451,7 +620,9 @@ private fun CatapultHomePreview() {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             CatapultHomeContent(
                 isServiceEnabled = false,
+                isCaptureActive = false,
                 onOpenAccessibilitySettings = {},
+                onToggleScreenCapture = {},
             )
         }
     }

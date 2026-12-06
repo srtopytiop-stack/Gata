@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -24,6 +25,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.annotation.RequiresApi
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -71,15 +73,15 @@ class CatapultAccessibilityService : AccessibilityService() {
     private var shotCount = 0
     private var activeSequenceToken = 0
 
-    // Closed-loop vision memory & bracketing self-correction
+    // Short-term target tracking memory
     private var lastTargetNormX: Float? = null
     private var lastTargetNormY: Float? = null
     private var consecutiveMisses = 0
     private var adaptiveOffset = 1.0f
-    private val bracketOffsets = floatArrayOf(0.05f, -0.05f, 0.09f, -0.09f)
+    private val bracketOffsets = floatArrayOf(0.04f, -0.04f, 0.08f, -0.08f)
     private var emptyScanCount = 0
 
-    // Per-shot 3-frame impact tracking state
+    // Consecutive-frame impact tracking state
     private var shotBestImpactX: Float? = null
     private var shotBestImpactY: Float? = null
     private var shotSawExplosion = false
@@ -97,6 +99,7 @@ class CatapultAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        SpatialMemorySolver.loadGrid(this)
         BallisticSolver.loadCalibration(this)
         updateScreenBounds()
         createVisualMarkers()
@@ -104,7 +107,7 @@ class CatapultAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Vision + gesture automation is controlled via the floating control bar.
+        // Vision + spatial automation is controlled directly via the floating control bar.
     }
 
     override fun onInterrupt() {
@@ -433,7 +436,7 @@ class CatapultAccessibilityService : AccessibilityService() {
     }
 
     private fun formatLearnedFactor(): String =
-        String.format(Locale.US, "K=%.2f", BallisticSolver.learnedPowerFactor)
+        String.format(Locale.US, "K=%.2f", SpatialMemorySolver.calibrationSummaryFactor())
 
     private fun updateLearnedFactorDisplay() {
         if (::learnedFactorView.isInitialized) {
@@ -442,7 +445,9 @@ class CatapultAccessibilityService : AccessibilityService() {
     }
 
     private fun resetLearnedCalibration() {
+        SpatialMemorySolver.resetGrid(this)
         BallisticSolver.resetCalibration(this)
+        VisionEngine.resetMotionHistory()
         resetClosedLoopMemory()
         impactMarkerView?.visibility = View.GONE
         updateLearnedFactorDisplay()
@@ -582,6 +587,7 @@ class CatapultAccessibilityService : AccessibilityService() {
     private fun startAutomation() {
         isRunning = true
         activeSequenceToken++
+        VisionEngine.resetMotionHistory()
         resetClosedLoopMemory()
         val token = activeSequenceToken
         updatePlayPauseVisuals()
@@ -678,29 +684,46 @@ class CatapultAccessibilityService : AccessibilityService() {
         if (!isRunning || token != activeSequenceToken) return
 
         updateScreenBounds()
-        if (targetMode == TargetMode.SMART && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            captureAndProcessSmartShot(token)
+        if (targetMode == TargetMode.SMART) {
+            val fastFrame = ScreenCaptureManager.getLatestFrame(maxAgeMs = 400L)
+            if (fastFrame != null) {
+                if (!visionExecutor.isShutdown) {
+                    visionExecutor.execute {
+                        val detection = VisionEngine.detectEnemies(fastFrame)
+                        mainHandler.post {
+                            if (isRunning && token == activeSequenceToken) {
+                                handleDetectionResult(token, detection)
+                            }
+                        }
+                    }
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                captureFallbackScreenshotAndDetect(token)
+            } else {
+                executeBlindShot(token)
+            }
         } else {
             executeBlindShot(token)
         }
     }
 
-    private fun captureAndProcessSmartShot(token: Int) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            executeBlindShot(token)
-            return
-        }
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun captureFallbackScreenshotAndDetect(token: Int) {
         if (visionExecutor.isShutdown) return
-
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
             visionExecutor,
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
-                    val result = EnemyDetector.detectFromScreenshot(screenshot)
+                    val frame = screenshotToCapturedFrame(screenshot)
+                    val detection = if (frame != null) {
+                        VisionEngine.detectEnemies(frame)
+                    } else {
+                        VisionDetectionResult(emptyList(), 0, 1.0f)
+                    }
                     mainHandler.post {
                         if (isRunning && token == activeSequenceToken) {
-                            handleDetectionResult(token, result)
+                            handleDetectionResult(token, detection)
                         }
                     }
                 }
@@ -716,7 +739,25 @@ class CatapultAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun handleDetectionResult(token: Int, detection: DetectionResult) {
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun screenshotToCapturedFrame(screenshot: ScreenshotResult): CapturedFrame? {
+        val buffer = screenshot.hardwareBuffer
+        var hardwareBitmap: Bitmap? = null
+        var softwareBitmap: Bitmap? = null
+        return try {
+            hardwareBitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace) ?: return null
+            softwareBitmap = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+            hardwareBitmap.recycle()
+            hardwareBitmap = null
+            ScreenCaptureManager.frameFromBitmap(softwareBitmap)
+        } finally {
+            hardwareBitmap?.let { if (!it.isRecycled) it.recycle() }
+            softwareBitmap?.let { if (!it.isRecycled) it.recycle() }
+            buffer.close()
+        }
+    }
+
+    private fun handleDetectionResult(token: Int, detection: VisionDetectionResult) {
         if (!isRunning || token != activeSequenceToken) return
 
         updateEnemyIndicator(detection.enemyCount)
@@ -749,7 +790,8 @@ class CatapultAccessibilityService : AccessibilityService() {
                     targetNormY = null,
                 )
             } else {
-                scheduleNextCycle(token, IDLE_RESCAN_DELAY_MS)
+                val delay = if (ScreenCaptureManager.isCapturing.value) FAST_IDLE_RESCAN_MS else IDLE_RESCAN_DELAY_MS
+                scheduleNextCycle(token, delay)
             }
             return
         }
@@ -758,7 +800,6 @@ class CatapultAccessibilityService : AccessibilityService() {
         val primary = detection.targets.first()
         showTargetMarker(primary.normX, primary.normY)
 
-        // Short-term memory & bracketing self-correction if same enemy survives
         val prevX = lastTargetNormX
         val prevY = lastTargetNormY
         val sameTargetStillPresent = prevX != null &&
@@ -780,7 +821,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         lastTargetNormX = primary.normX
         lastTargetNormY = primary.normY
 
-        val swipe = BallisticSolver.solveFromTarget(
+        val swipe = SpatialMemorySolver.solveFromTarget(
             screenWidth = w,
             screenHeight = h,
             targetNormX = primary.normX,
@@ -828,7 +869,7 @@ class CatapultAccessibilityService : AccessibilityService() {
         swipe: SwipeVector,
         width: Float,
         height: Float,
-        detection: DetectionResult?,
+        detection: VisionDetectionResult?,
         targetNormX: Float?,
         targetNormY: Float?,
     ) {
@@ -857,10 +898,7 @@ class CatapultAccessibilityService : AccessibilityService() {
                         primaryTargetNormX = targetNormX,
                     )
                     dispatchTapQueue(tapQueue, width, height, token) {
-                        if (targetNormX != null &&
-                            targetNormY != null &&
-                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-                        ) {
+                        if (targetNormX != null && targetNormY != null) {
                             startImpactTrackingSequence(token, targetNormX, targetNormY)
                         } else {
                             scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
@@ -893,27 +931,91 @@ class CatapultAccessibilityService : AccessibilityService() {
         shotSawExplosion = false
         shotEnemyDisappeared = false
 
-        val checkTimesMs = IMPACT_CHECK_OFFSETS_MS
-        checkTimesMs.forEachIndexed { index, delayMs ->
-            mainHandler.postDelayed(
-                {
-                    if (!isRunning || token != activeSequenceToken) return@postDelayed
-                    val isFinalCheck = index == checkTimesMs.lastIndex
-                    performImpactCheck(token, targetNormX, targetNormY, isFinalCheck)
-                },
-                delayMs,
+        if (ScreenCaptureManager.isCapturing.value) {
+            // High-FPS consecutive frame tracking (~60ms intervals) via MediaProjection
+            scheduleHighFpsImpactPoll(
+                token = token,
+                targetNormX = targetNormX,
+                targetNormY = targetNormY,
+                elapsedMs = HIGH_FPS_TRACK_START_MS,
+                initialDelayMs = HIGH_FPS_TRACK_START_MS,
             )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Fallback 3-frame takeScreenshot tracking on API 30+
+            FALLBACK_CHECK_OFFSETS_MS.forEachIndexed { index, delayMs ->
+                mainHandler.postDelayed(
+                    {
+                        if (!isRunning || token != activeSequenceToken) return@postDelayed
+                        performFallbackImpactCheck(
+                            token = token,
+                            targetNormX = targetNormX,
+                            targetNormY = targetNormY,
+                            isFinalCheck = index == FALLBACK_CHECK_OFFSETS_MS.lastIndex,
+                        )
+                    },
+                    delayMs,
+                )
+            }
+        } else {
+            scheduleNextCycle(token, cooldownOptionsMs[cooldownIndex])
         }
     }
 
-    private fun performImpactCheck(
+    private fun scheduleHighFpsImpactPoll(
+        token: Int,
+        targetNormX: Float,
+        targetNormY: Float,
+        elapsedMs: Long,
+        initialDelayMs: Long,
+    ) {
+        mainHandler.postDelayed(
+            {
+                if (!isRunning || token != activeSequenceToken) return@postDelayed
+                val frame = ScreenCaptureManager.getLatestFrame(maxAgeMs = 250L)
+                if (frame != null && !visionExecutor.isShutdown) {
+                    visionExecutor.execute {
+                        val obs = VisionEngine.trackImpactFrame(frame, targetNormX, targetNormY)
+                        mainHandler.post {
+                            if (!isRunning || token != activeSequenceToken) return@post
+                            applyImpactObservation(obs)
+                            if (shotSawExplosion || elapsedMs >= HIGH_FPS_TRACK_END_MS) {
+                                finalizeImpactLearning(token, targetNormX, targetNormY, elapsedMs)
+                            } else {
+                                scheduleHighFpsImpactPoll(
+                                    token = token,
+                                    targetNormX = targetNormX,
+                                    targetNormY = targetNormY,
+                                    elapsedMs = elapsedMs + HIGH_FPS_POLL_INTERVAL_MS,
+                                    initialDelayMs = HIGH_FPS_POLL_INTERVAL_MS,
+                                )
+                            }
+                        }
+                    }
+                } else if (elapsedMs >= HIGH_FPS_TRACK_END_MS) {
+                    finalizeImpactLearning(token, targetNormX, targetNormY, elapsedMs)
+                } else {
+                    scheduleHighFpsImpactPoll(
+                        token = token,
+                        targetNormX = targetNormX,
+                        targetNormY = targetNormY,
+                        elapsedMs = elapsedMs + HIGH_FPS_POLL_INTERVAL_MS,
+                        initialDelayMs = HIGH_FPS_POLL_INTERVAL_MS,
+                    )
+                }
+            },
+            initialDelayMs,
+        )
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun performFallbackImpactCheck(
         token: Int,
         targetNormX: Float,
         targetNormY: Float,
         isFinalCheck: Boolean,
     ) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || visionExecutor.isShutdown) {
-            if (isFinalCheck) finalizeImpactLearning(token, targetNormX, targetNormY)
+        if (visionExecutor.isShutdown) {
+            if (isFinalCheck) finalizeImpactLearning(token, targetNormX, targetNormY, FALLBACK_CHECK_OFFSETS_MS.last())
             return
         }
 
@@ -922,26 +1024,17 @@ class CatapultAccessibilityService : AccessibilityService() {
             visionExecutor,
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
-                    val obs = ImpactTracker.trackFromScreenshot(screenshot, targetNormX, targetNormY)
+                    val frame = screenshotToCapturedFrame(screenshot)
+                    val obs = if (frame != null) {
+                        VisionEngine.trackImpactFrame(frame, targetNormX, targetNormY)
+                    } else {
+                        VisionImpactResult(null, null, false, false, false)
+                    }
                     mainHandler.post {
                         if (!isRunning || token != activeSequenceToken) return@post
-
-                        if (obs.impactX != null && obs.impactY != null) {
-                            if (obs.isExplosion || !shotSawExplosion) {
-                                shotBestImpactX = obs.impactX
-                                shotBestImpactY = obs.impactY
-                            }
-                            if (obs.isExplosion) {
-                                shotSawExplosion = true
-                            }
-                            showImpactMarker(obs.impactX, obs.impactY)
-                        }
-                        if (obs.enemyDisappeared) {
-                            shotEnemyDisappeared = true
-                        }
-
+                        applyImpactObservation(obs)
                         if (isFinalCheck) {
-                            finalizeImpactLearning(token, targetNormX, targetNormY)
+                            finalizeImpactLearning(token, targetNormX, targetNormY, FALLBACK_CHECK_OFFSETS_MS.last())
                         }
                     }
                 }
@@ -949,7 +1042,7 @@ class CatapultAccessibilityService : AccessibilityService() {
                 override fun onFailure(errorCode: Int) {
                     mainHandler.post {
                         if (isFinalCheck && isRunning && token == activeSequenceToken) {
-                            finalizeImpactLearning(token, targetNormX, targetNormY)
+                            finalizeImpactLearning(token, targetNormX, targetNormY, FALLBACK_CHECK_OFFSETS_MS.last())
                         }
                     }
                 }
@@ -957,10 +1050,27 @@ class CatapultAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun applyImpactObservation(obs: VisionImpactResult) {
+        if (obs.impactX != null && obs.impactY != null) {
+            if (obs.isExplosion || !shotSawExplosion) {
+                shotBestImpactX = obs.impactX
+                shotBestImpactY = obs.impactY
+            }
+            if (obs.isExplosion) {
+                shotSawExplosion = true
+            }
+            showImpactMarker(obs.impactX, obs.impactY)
+        }
+        if (obs.enemyDisappeared) {
+            shotEnemyDisappeared = true
+        }
+    }
+
     private fun finalizeImpactLearning(
         token: Int,
         targetNormX: Float,
         targetNormY: Float,
+        trackedElapsedMs: Long,
     ) {
         if (!isRunning || token != activeSequenceToken) return
 
@@ -969,7 +1079,7 @@ class CatapultAccessibilityService : AccessibilityService() {
 
         if (trackedX != null && trackedY != null) {
             showImpactMarker(trackedX, trackedY)
-            BallisticSolver.learnFromImpact(
+            SpatialMemorySolver.learnFromImpact(
                 targetX = targetNormX,
                 targetY = targetNormY,
                 impactX = trackedX,
@@ -979,7 +1089,7 @@ class CatapultAccessibilityService : AccessibilityService() {
             )
             updateLearnedFactorDisplay()
         } else if (shotEnemyDisappeared) {
-            BallisticSolver.learnFromImpact(
+            SpatialMemorySolver.learnFromImpact(
                 targetX = targetNormX,
                 targetY = targetNormY,
                 impactX = targetNormX,
@@ -990,14 +1100,14 @@ class CatapultAccessibilityService : AccessibilityService() {
             updateLearnedFactorDisplay()
         }
 
-        val remainingCooldown = max(140L, cooldownOptionsMs[cooldownIndex] - IMPACT_CHECK_OFFSETS_MS.last())
+        val remainingCooldown = max(140L, cooldownOptionsMs[cooldownIndex] - trackedElapsedMs)
         scheduleNextCycle(token, remainingCooldown)
     }
 
     private fun buildPostShotTapQueue(
         width: Float,
         height: Float,
-        detection: DetectionResult?,
+        detection: VisionDetectionResult?,
         primaryTargetNormX: Float?,
     ): ArrayDeque<Pair<Float, Float>> {
         val queue = ArrayDeque<Pair<Float, Float>>()
@@ -1090,7 +1200,11 @@ class CatapultAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val MARKER_SIZE_DP = 36
-        private val IMPACT_CHECK_OFFSETS_MS = longArrayOf(380L, 620L, 860L)
+        private const val HIGH_FPS_TRACK_START_MS = 180L
+        private const val HIGH_FPS_TRACK_END_MS = 840L
+        private const val HIGH_FPS_POLL_INTERVAL_MS = 60L
+        private val FALLBACK_CHECK_OFFSETS_MS = longArrayOf(380L, 620L, 860L)
+        private const val FAST_IDLE_RESCAN_MS = 220L
         private const val IDLE_RESCAN_DELAY_MS = 650L
         private const val EXPLORATORY_SWEEP_INTERVAL = 6
         private const val SAME_TARGET_TOLERANCE_X = 0.055f
