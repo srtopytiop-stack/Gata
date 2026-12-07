@@ -37,10 +37,10 @@ jobs:
           fi
 
       - name: Pre-fetch Robolectric SDK runtime via Gradle
-        run: gradle :app:prepareRobolectricSdks --no-daemon
+        run: gradle :app:prepareRobolectricSdks --no-daemon --no-configuration-cache
 
       - name: Run unit tests
-        run: gradle testDebugUnitTest --no-daemon --stacktrace
+        run: gradle testDebugUnitTest --no-daemon --no-configuration-cache --stacktrace
 
       - name: Upload unit test report on failure
         if: failure()
@@ -50,7 +50,7 @@ jobs:
           path: app/build/reports/tests/testDebugUnitTest/
 
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon --no-configuration-cache
 
       - name: Upload app-debug.apk
         uses: actions/upload-artifact@v4
